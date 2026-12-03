@@ -4,10 +4,7 @@
 
 O **Monex** centraliza contas bancárias, cartões de crédito com ciclo real de fatura, movimentações do dia a dia, orçamento anual em matriz de 12 meses, reservas/metas e planejamento de compromissos futuros — tudo calculado em tempo real a partir de uma **Fonte Única de Verdade** no banco de dados.
 
-<!--
-Depois do deploy na Vercel, descomente e preencha os links abaixo:
-- **Demo em produção:** https://seu-app.vercel.app
--->
+- **Demo em produção:** [https://monex-sepia.vercel.app](https://monex-sepia.vercel.app)
 
 ---
 
@@ -106,8 +103,8 @@ O schema em [`supabase/schema.sql`](supabase/schema.sql) cria **9 tabelas** no P
 
 1. **Clone o repositório e instale as dependências:**
    ```bash
-   git clone https://github.com/SEU-USUARIO/monex.git
-   cd monex
+   git clone https://github.com/Raphael-reis13/Monex.git
+   cd Monex
    npm install
    ```
 
@@ -149,12 +146,31 @@ npm run lint        # Verifica padrões de código com ESLint
 
 ## Capturas de Tela
 
-<!--
-Dica para o portfólio: depois de publicar, salve 3 ou 4 prints (Dashboard, Cartões, Orçamento Mensal e Planejamento) em uma pasta `public/screenshots/` ou suba nas issues do GitHub e adicione aqui:
-![Dashboard Monex](public/screenshots/dashboard.png)
--->
+### Dashboard
+<img width="1920" height="945" alt="dashboard-monex" src="https://github.com/user-attachments/assets/1bfb1eda-b1fb-4536-b16c-f4c3820c8050" />
 
-*Adicione aqui capturas de tela da aplicação após o deploy em produção.*
+<br><br>
+
+---
+
+### Cartões
+<img width="1920" height="945" alt="cartoes-monex" src="https://github.com/user-attachments/assets/474701f9-72a7-4a1f-b246-2484be6b539e" />
+
+<br><br>
+
+---
+
+### Orçamento Mensal
+<img width="1920" height="945" alt="orcamento-mensal-monex" src="https://github.com/user-attachments/assets/f1802ebf-7b23-41cf-acf7-e5aa6c949ac6" />
+
+<br><br>
+
+---
+
+### Planejamento
+<img width="1920" height="945" alt="planejamento-monex" src="https://github.com/user-attachments/assets/3072e06e-cc32-49a3-b516-7beef0adc0f0" />
+
+<br><br>
 
 ---
 
