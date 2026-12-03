@@ -1,0 +1,41 @@
+name: Keep Supabase Alive
+
+on:
+  schedule:
+    # Executa às 10:00 UTC (07:00 BRT) toda segunda e quinta-feira (intervalo máx. de 3–4 dias)
+    - cron: '0 10 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase REST API
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "Erro: configure os secrets SUPABASE_URL e SUPABASE_ANON_KEY em Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+          # Remove barra final da URL caso exista
+          BASE_URL="${SUPABASE_URL%/}"
+
+          # Consulta leve (retorna [] com HTTP 200 por causa do RLS, garantindo atividade real no PostgreSQL sem expor dados)
+          status_code=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            "$BASE_URL/rest/v1/profiles?select=id&limit=1")
+
+          echo "HTTP Status: $status_code"
+          if [ "$status_code" -lt 200 ] || [ "$status_code" -ge 400 ]; then
+            echo "Falha ao pingar o Supabase (HTTP $status_code)"
+            exit 1
+          fi
+
+          echo "Supabase ativo e respondendo normalmente."
