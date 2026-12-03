@@ -1,0 +1,397 @@
+import { describe, expect, it } from 'vitest'
+import {
+  DbAccount,
+  DbCardInvoice,
+  DbCreditCard,
+  DbTransaction,
+  adicionarMeses,
+  calcularPeriodoFatura,
+  calcularResumoFaturaCiclo,
+  calcularSaldoMesOrcamento,
+  calcularSaldoProjetadoConta,
+  calcularSaldoRealConta,
+  calcularSaldoReserva,
+  formatarDataCurtaBR,
+  getDatasFatura,
+  getUltimoDiaMesISO,
+  montarDataDiaNoMes,
+  parseValorBR,
+} from './monex-helpers'
+
+function criarConta(overrides: Partial<DbAccount> = {}): DbAccount {
+  return {
+    id: 'acc-c6',
+    user_id: 'user-1',
+    name: 'C6',
+    account_type: 'corrente',
+    description: null,
+    initial_balance: 1000,
+    include_in_total: true,
+    is_archived: false,
+    created_at: '2026-12-01T00:00:00Z',
+    ...overrides,
+  }
+}
+
+function criarCartao(overrides: Partial<DbCreditCard> = {}): DbCreditCard {
+  return {
+    id: 'card-c6',
+    user_id: 'user-1',
+    linked_account_id: 'acc-c6',
+    name: 'C6',
+    credit_limit: 1000,
+    closing_day: 4,
+    due_day: 10,
+    is_archived: false,
+    created_at: '2026-12-01T00:00:00Z',
+    ...overrides,
+  }
+}
+
+function criarTx(overrides: Partial<DbTransaction> = {}): DbTransaction {
+  return {
+    id: 'tx-1',
+    user_id: 'user-1',
+    kind: 'despesa',
+    description: 'Teste',
+    amount: 0,
+    date: '2026-12-02',
+    paid_date: null,
+    status: 'pago',
+    payment_method: 'pix',
+    account_id: 'acc-c6',
+    destination_account_id: null,
+    card_id: null,
+    invoice_id: null,
+    category_id: null,
+    reserve_id: null,
+    destination_reserve_id: null,
+    recurring_rule_id: null,
+    installment_group_id: null,
+    installment_number: null,
+    installment_total: null,
+    third_party_amount: 0,
+    third_party_name: null,
+    related_transaction_id: null,
+    show_in_planning: false,
+    notes: null,
+    created_at: '2026-12-02T10:00:00Z',
+    ...overrides,
+  }
+}
+
+describe('Monex — Regras de Contas (Saldo Real vs. Projetado)', () => {
+  it('mantém saldo inicial quando não há movimentações', () => {
+    const conta = criarConta({ initial_balance: 1000 })
+    expect(calcularSaldoRealConta(conta, [])).toBe(1000)
+    expect(calcularSaldoProjetadoConta(conta, [])).toBe(1000)
+  })
+
+  it('despesa pendente (a_vencer) altera apenas o Saldo Projetado, nunca o Saldo Real', () => {
+    const conta = criarConta({ initial_balance: 1000 })
+    const txs = [
+      criarTx({ kind: 'despesa', amount: 1200, status: 'a_vencer', payment_method: 'pix' }),
+    ]
+    expect(calcularSaldoRealConta(conta, txs)).toBe(1000)
+    expect(calcularSaldoProjetadoConta(conta, txs)).toBe(-200)
+  })
+
+  it('compra no crédito NÃO altera o saldo da conta bancária (apenas pagamento_fatura altera)', () => {
+    const conta = criarConta({ initial_balance: 1000 })
+    const txs = [
+      criarTx({
+        id: 'tx-cred',
+        kind: 'despesa',
+        amount: 394.9,
+        status: 'a_vencer',
+        payment_method: 'credito',
+        account_id: null,
+        card_id: 'card-c6',
+      }),
+      criarTx({
+        id: 'tx-adv',
+        kind: 'pagamento_fatura',
+        amount: 4.9,
+        status: 'pago',
+        payment_method: 'transferencia',
+        account_id: 'acc-c6',
+        card_id: 'card-c6',
+        notes: 'adiantamento',
+      }),
+    ]
+    expect(calcularSaldoRealConta(conta, txs)).toBeCloseTo(995.1, 2)
+  })
+
+  it('estornar movimentação (pago -> pendente) devolve o dinheiro ao Saldo Real', () => {
+    const conta = criarConta({ initial_balance: 500 })
+    const txPaga = criarTx({ kind: 'despesa', amount: 25, status: 'pago' })
+    expect(calcularSaldoRealConta(conta, [txPaga])).toBe(475)
+
+    const txEstornada = { ...txPaga, status: 'pendente' as const }
+    expect(calcularSaldoRealConta(conta, [txEstornada])).toBe(500)
+  })
+
+  it('transferência entre contas debita origem e credita destino preservando soma total', () => {
+    const c6 = criarConta({ id: 'acc-c6', initial_balance: 1000 })
+    const nu = criarConta({ id: 'acc-nu', name: 'Nubank', initial_balance: 500 })
+    const txs = [
+      criarTx({
+        kind: 'transferencia',
+        amount: 250,
+        status: 'concluida',
+        account_id: 'acc-c6',
+        destination_account_id: 'acc-nu',
+      }),
+    ]
+    expect(calcularSaldoRealConta(c6, txs)).toBe(750)
+    expect(calcularSaldoRealConta(nu, txs)).toBe(750)
+  })
+
+  it('reembolso de terceiro recebido entra no Saldo Real da conta', () => {
+    const c6 = criarConta({ initial_balance: 995.1 })
+    const txs = [
+      criarTx({
+        kind: 'reembolso_terceiro',
+        amount: 25,
+        status: 'recebido',
+        account_id: 'acc-c6',
+      }),
+    ]
+    expect(calcularSaldoRealConta(c6, txs)).toBeCloseTo(1020.1, 2)
+  })
+
+  it('aporte debita conta, resgate credita conta e rendimento NÃO altera conta bancária', () => {
+    const nu = criarConta({ id: 'acc-nu', initial_balance: 500 })
+    const txs = [
+      criarTx({
+        id: 't1',
+        kind: 'aporte_reserva',
+        amount: 300,
+        status: 'concluida',
+        account_id: 'acc-nu',
+        reserve_id: 'res-1',
+      }),
+      criarTx({
+        id: 't2',
+        kind: 'resgate_reserva',
+        amount: 100,
+        status: 'concluida',
+        account_id: 'acc-nu',
+        reserve_id: 'res-1',
+      }),
+      criarTx({
+        id: 't3',
+        kind: 'rendimento_reserva',
+        amount: 20,
+        status: 'concluida',
+        account_id: null,
+        reserve_id: 'res-1',
+      }),
+    ]
+    expect(calcularSaldoRealConta(nu, txs)).toBe(300)
+    expect(calcularSaldoReserva('res-1', txs)).toBe(220)
+  })
+})
+
+describe('Monex — Ciclo de Fatura de Cartões (Fechamento e Vencimento)', () => {
+  it('compra em 02/12 com fechamento dia 04 cai na fatura de Novembro (fecha 04/12, vence 10/12)', () => {
+    expect(calcularPeriodoFatura('2026-12-02', 4)).toEqual({ year: 2026, month: 11 })
+    const datas = getDatasFatura(2026, 11, 4, 10)
+    expect(datas.aberturaIso).toBe('2026-11-04')
+    expect(datas.fechamentoIso).toBe('2026-12-04')
+    expect(datas.vencimentoIso).toBe('2026-12-10')
+    expect(datas.fechamentoLabel).toBe('04/12')
+    expect(datas.vencimentoLabel).toBe('10/12')
+  })
+
+  it('compra no próprio dia do fechamento (04/12) já entra na fatura de Dezembro (virada de ano)', () => {
+    expect(calcularPeriodoFatura('2026-12-04', 4)).toEqual({ year: 2026, month: 12 })
+    const datas = getDatasFatura(2026, 12, 4, 10)
+    expect(datas.fechamentoIso).toBe('2027-01-04')
+    expect(datas.vencimentoIso).toBe('2027-01-10')
+  })
+
+  it('compra em 02/01 com fechamento dia 04 volta para fatura de Dezembro do ano anterior', () => {
+    expect(calcularPeriodoFatura('2027-01-02', 4)).toEqual({ year: 2026, month: 12 })
+  })
+
+  it('ajusta dias inexistentes (ex.: dia 31 em fevereiro) com segurança', () => {
+    expect(montarDataDiaNoMes(2026, 2, 31)).toBe('2026-02-28')
+    expect(getUltimoDiaMesISO(2026, 2)).toBe('2026-02-28')
+    expect(adicionarMeses(2026, 12, 1)).toEqual({ year: 2027, month: 1 })
+    expect(adicionarMeses(2026, 1, -1)).toEqual({ year: 2025, month: 12 })
+  })
+})
+
+describe('Monex — Resumo de Fatura (Terceiros + Adiantamentos + Estornos + Pagamento)', () => {
+  it('calcula exatamente o cenário real: compra 394,90 + terceiro 25,00 + adiantamento 4,90', () => {
+    const card = criarCartao({ id: 'card-c6', closing_day: 4, due_day: 10 })
+    const invoices: DbCardInvoice[] = [
+      {
+        id: 'inv-nov',
+        user_id: 'user-1',
+        card_id: 'card-c6',
+        reference_year: 2026,
+        reference_month: 11,
+        closing_date: '2026-12-04',
+        due_date: '2026-12-10',
+        status: 'aberta',
+        paid_amount: 0,
+        paid_at: null,
+        paid_from_account_id: null,
+        created_at: '2026-12-02T00:00:00Z',
+      },
+    ]
+    const txs: DbTransaction[] = [
+      criarTx({
+        id: 'tx-1',
+        kind: 'despesa',
+        amount: 394.9,
+        date: '2026-12-02',
+        status: 'a_vencer',
+        payment_method: 'credito',
+        account_id: null,
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+        third_party_amount: 25,
+        third_party_name: 'Vitor',
+      }),
+      criarTx({
+        id: 'tx-2',
+        kind: 'pagamento_fatura',
+        amount: 4.9,
+        date: '2026-12-02',
+        status: 'pago',
+        payment_method: 'transferencia',
+        account_id: 'acc-c6',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+        notes: 'adiantamento',
+      }),
+    ]
+
+    const resumo = calcularResumoFaturaCiclo({
+      card,
+      year: 2026,
+      month1To12: 11,
+      transactions: txs,
+      invoices,
+    })
+
+    expect(resumo.compras).toBe(394.9)
+    expect(resumo.adiantamentos).toBe(4.9)
+    expect(resumo.faturaAtual).toBe(390)
+    expect(resumo.terceiros).toBe(25)
+    expect(resumo.suaParteEstimada).toBe(365)
+    expect(resumo.saldoAPagar).toBe(390)
+    // Total do usuário no Orçamento Mensal (suaParteEstimada + adiantamentos) = 369,90
+    expect(resumo.suaParteEstimada + resumo.adiantamentos).toBeCloseTo(369.9, 2)
+  })
+
+  it('pagamento após fechamento zera saldoAPagar mas preserva faturaAtual e suaParteEstimada', () => {
+    const card = criarCartao({ id: 'card-c6', closing_day: 4, due_day: 10 })
+    const invoices: DbCardInvoice[] = [
+      {
+        id: 'inv-nov',
+        user_id: 'user-1',
+        card_id: 'card-c6',
+        reference_year: 2026,
+        reference_month: 11,
+        closing_date: '2026-12-04',
+        due_date: '2026-12-10',
+        status: 'paga',
+        paid_amount: 390,
+        paid_at: '2026-12-10',
+        paid_from_account_id: 'acc-c6',
+        created_at: '2026-12-02T00:00:00Z',
+      },
+    ]
+    const txs: DbTransaction[] = [
+      criarTx({
+        id: 'tx-compra',
+        kind: 'despesa',
+        amount: 400,
+        date: '2026-11-20',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+      }),
+      criarTx({
+        id: 'tx-estorno',
+        kind: 'credito_fatura',
+        amount: 10,
+        date: '2026-11-22',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+      }),
+      criarTx({
+        id: 'tx-pgto',
+        kind: 'pagamento_fatura',
+        amount: 390,
+        date: '2026-12-10',
+        payment_method: 'transferencia',
+        account_id: 'acc-c6',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+        notes: 'pagamento',
+      }),
+    ]
+
+    const resumo = calcularResumoFaturaCiclo({
+      card,
+      year: 2026,
+      month1To12: 11,
+      transactions: txs,
+      invoices,
+    })
+
+    expect(resumo.faturaAtual).toBe(390)
+    expect(resumo.suaParteEstimada).toBe(390)
+    expect(resumo.pagamentos).toBe(390)
+    expect(resumo.saldoAPagar).toBe(0)
+  })
+})
+
+describe('Monex — Reservas & Fórmula do Orçamento Mensal', () => {
+  it('transferência entre reservas move saldo de A para B sem perder valor', () => {
+    const txs = [
+      criarTx({
+        id: 'a1',
+        kind: 'aporte_reserva',
+        amount: 1000,
+        status: 'concluida',
+        reserve_id: 'res-a',
+      }),
+      criarTx({
+        id: 't1',
+        kind: 'transferencia_reserva',
+        amount: 350,
+        status: 'concluida',
+        reserve_id: 'res-a',
+        destination_reserve_id: 'res-b',
+      }),
+    ]
+    expect(calcularSaldoReserva('res-a', txs)).toBe(650)
+    expect(calcularSaldoReserva('res-b', txs)).toBe(350)
+  })
+
+  it('aplica a fórmula oficial do Orçamento Mensal (sem Completar c/ reserva)', () => {
+    // Receitas 5000 - Despesas 3500 - Aportes 400 - Investimentos 200 + Resgates 100 = 1000
+    const saldo = calcularSaldoMesOrcamento({
+      receitas: 5000,
+      despesas: 3500,
+      aportesReservas: 400,
+      investimentos: 200,
+      resgatesReservas: 100,
+    })
+    expect(saldo).toBe(1000)
+  })
+
+  it('converte valores monetários BR e formata datas curtas corretamente', () => {
+    expect(parseValorBR('R$ 1.234,56')).toBe(1234.56)
+    expect(parseValorBR('4,90')).toBe(4.9)
+    expect(parseValorBR('0')).toBe(0)
+    expect(formatarDataCurtaBR('2026-12-02')).toBe('02/12')
+  })
+})

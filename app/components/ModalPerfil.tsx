@@ -1,0 +1,766 @@
+'use client'
+
+import { useEffect, useState } from 'react'
+import { useRouter } from 'next/navigation'
+import { supabase } from '@/lib/supabase'
+import { DbProfile, PreferredCurrency } from '@/lib/monex-helpers'
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  User,
+  X,
+} from 'lucide-react'
+
+const UFS_BRASIL = [
+  'AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO',
+  'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI',
+  'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
+]
+
+const MOEDAS_SUPORTADAS: { code: PreferredCurrency; label: string }[] = [
+  { code: 'BRL', label: 'BRL — Real Brasileiro (R$)' },
+  { code: 'USD', label: 'USD — Dólar Americano ($)' },
+  { code: 'EUR', label: 'EUR — Euro (€)' },
+  { code: 'GBP', label: 'GBP — Libra Esterlina (£)' },
+]
+
+interface ModalPerfilProps {
+  open: boolean
+  userId: string | null
+  userEmail: string
+  initialFullName?: string
+  onClose: () => void
+  onProfileUpdated?: (fullName: string) => void
+}
+
+type AbaPerfil = 'dados' | 'seguranca' | 'perigo'
+
+function extrairIniciais(nome: string, email: string): string {
+  const limpo = nome.trim()
+  if (limpo) {
+    const partes = limpo.split(/\s+/).filter(Boolean)
+    if (partes.length >= 2) {
+      return `${partes[0][0]}${partes[partes.length - 1][0]}`.toUpperCase()
+    }
+    return limpo.slice(0, 2).toUpperCase()
+  }
+  return (email.trim()[0] || 'U').toUpperCase()
+}
+
+export default function ModalPerfil({
+  open,
+  userId,
+  userEmail,
+  initialFullName = '',
+  onClose,
+  onProfileUpdated,
+}: ModalPerfilProps) {
+  const router = useRouter()
+
+  const [aba, setAba] = useState<AbaPerfil>('dados')
+  const [carregandoDados, setCarregandoDados] = useState(false)
+
+  // Campos de dados pessoais
+  const [fullName, setFullName] = useState(initialFullName)
+  const [phone, setPhone] = useState('')
+  const [birthDate, setBirthDate] = useState('')
+  const [address, setAddress] = useState('')
+  const [city, setCity] = useState('')
+  const [stateUf, setStateUf] = useState('')
+  const [preferredCurrency, setPreferredCurrency] = useState<PreferredCurrency>('BRL')
+  const [salvandoDados, setSalvandoDados] = useState(false)
+
+  // Alteração de senha
+  const [novaSenha, setNovaSenha] = useState('')
+  const [confirmarNovaSenha, setConfirmarNovaSenha] = useState('')
+  const [mostrarSenhas, setMostrarSenhas] = useState(false)
+  const [salvandoSenha, setSalvandoSenha] = useState(false)
+
+  // Zona de perigo
+  const [confirmarResetAberto, setConfirmarResetAberto] = useState(false)
+  const [textoReset, setTextoReset] = useState('')
+  const [executandoReset, setExecutandoReset] = useState(false)
+
+  const [confirmarExclusaoAberto, setConfirmarExclusaoAberto] = useState(false)
+  const [textoExclusao, setTextoExclusao] = useState('')
+  const [executandoExclusao, setExecutandoExclusao] = useState(false)
+
+  // Feedbacks
+  const [erro, setErro] = useState<string | null>(null)
+  const [sucesso, setSucesso] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open || !userId || !supabase) return
+
+    let ativo = true
+    setErro(null)
+    setSucesso(null)
+    setAba('dados')
+    setConfirmarResetAberto(false)
+    setTextoReset('')
+    setConfirmarExclusaoAberto(false)
+    setTextoExclusao('')
+    setNovaSenha('')
+    setConfirmarNovaSenha('')
+    setCarregandoDados(true)
+
+    const carregarPerfil = async () => {
+      try {
+        const { data, error } = await supabase!
+          .from('profiles')
+          .select('*')
+          .eq('id', userId)
+          .maybeSingle()
+
+        if (!ativo) return
+
+        if (error) {
+          // Se a tabela profiles ainda não foi aplicada no Supabase, mantém o fallback de nome
+          setFullName(initialFullName)
+          setCarregandoDados(false)
+          return
+        }
+
+        const perfil = data as DbProfile | null
+        setFullName(perfil?.full_name ?? initialFullName ?? '')
+        setPhone(perfil?.phone ?? '')
+        setBirthDate(perfil?.birth_date ?? '')
+        setAddress(perfil?.address ?? '')
+        setCity(perfil?.city ?? '')
+        setStateUf(perfil?.state ?? '')
+        setPreferredCurrency(perfil?.preferred_currency ?? 'BRL')
+      } finally {
+        if (ativo) setCarregandoDados(false)
+      }
+    }
+
+    void carregarPerfil()
+
+    return () => {
+      ativo = false
+    }
+  }, [open, userId, initialFullName])
+
+  if (!open) return null
+
+  const handleSalvarDados = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!supabase || !userId) return
+
+    setErro(null)
+    setSucesso(null)
+    setSalvandoDados(true)
+
+    const nomeLimpo = fullName.trim()
+
+    try {
+      const { error } = await supabase.from('profiles').upsert(
+        {
+          id: userId,
+          full_name: nomeLimpo || null,
+          phone: phone.trim() || null,
+          birth_date: birthDate || null,
+          address: address.trim() || null,
+          city: city.trim() || null,
+          state: stateUf || null,
+          preferred_currency: preferredCurrency,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+
+      if (error) {
+        const msgLower = error.message.toLowerCase()
+        if (msgLower.includes('relation') && msgLower.includes('profiles')) {
+          setErro(
+            'A tabela "profiles" ainda não foi criada no Supabase. Rode o script SQL de atualização no SQL Editor e tente novamente.'
+          )
+        } else {
+          setErro(`Erro ao salvar perfil: ${error.message}`)
+        }
+        return
+      }
+
+      // Mantém o nome e moeda sincronizados nos metadados do Auth também
+      await supabase.auth.updateUser({
+        data: { full_name: nomeLimpo || null, preferred_currency: preferredCurrency },
+      })
+
+      onProfileUpdated?.(nomeLimpo)
+      setSucesso('Dados do perfil salvos com sucesso!')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro inesperado ao salvar perfil.')
+    } finally {
+      setSalvandoDados(false)
+    }
+  }
+
+  const handleAlterarSenha = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!supabase) return
+
+    setErro(null)
+    setSucesso(null)
+
+    if (novaSenha.length < 6) {
+      setErro('A nova senha precisa ter pelo menos 6 caracteres.')
+      return
+    }
+    if (novaSenha !== confirmarNovaSenha) {
+      setErro('As senhas digitadas não conferem.')
+      return
+    }
+
+    setSalvandoSenha(true)
+    try {
+      const { error } = await supabase.auth.updateUser({ password: novaSenha })
+      if (error) {
+        setErro(error.message)
+        return
+      }
+      setNovaSenha('')
+      setConfirmarNovaSenha('')
+      setSucesso('Senha alterada com sucesso!')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro inesperado ao alterar senha.')
+    } finally {
+      setSalvandoSenha(false)
+    }
+  }
+
+  const handleResetarDadosFinanceiros = async () => {
+    if (!supabase) return
+    if (textoReset.trim().toUpperCase() !== 'RESETAR') {
+      setErro('Digite RESETAR exatamente como indicado para confirmar.')
+      return
+    }
+
+    setErro(null)
+    setSucesso(null)
+    setExecutandoReset(true)
+
+    try {
+      const { error } = await supabase.rpc('reset_my_financial_data')
+      if (error) {
+        setErro(
+          error.message.toLowerCase().includes('reset_my_financial_data')
+            ? 'A função "reset_my_financial_data" ainda não foi criada no Supabase. Rode o script SQL de atualização no SQL Editor.'
+            : `Erro ao resetar dados: ${error.message}`
+        )
+        setExecutandoReset(false)
+        return
+      }
+
+      // Limpa o cache da janela deslizante de recorrências
+      try {
+        Object.keys(window.sessionStorage).forEach((k) => {
+          if (k.startsWith('monex_rolling24_')) {
+            window.sessionStorage.removeItem(k)
+          }
+        })
+      } catch {}
+
+      onClose()
+      window.location.href = '/dashboard'
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro inesperado ao resetar dados.')
+      setExecutandoReset(false)
+    }
+  }
+
+  const handleExcluirConta = async () => {
+    if (!supabase) return
+    if (textoExclusao.trim().toUpperCase() !== 'EXCLUIR') {
+      setErro('Digite EXCLUIR exatamente como indicado para confirmar.')
+      return
+    }
+
+    setErro(null)
+    setSucesso(null)
+    setExecutandoExclusao(true)
+
+    try {
+      const { error } = await supabase.rpc('delete_my_account')
+      if (error) {
+        setErro(
+          error.message.toLowerCase().includes('delete_my_account')
+            ? 'A função "delete_my_account" ainda não foi criada no Supabase. Rode o script SQL de atualização no SQL Editor.'
+            : `Erro ao excluir conta: ${error.message}`
+        )
+        setExecutandoExclusao(false)
+        return
+      }
+
+      await supabase.auth.signOut()
+      onClose()
+      router.replace('/login')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro inesperado ao excluir conta.')
+      setExecutandoExclusao(false)
+    }
+  }
+
+  const iniciais = extrairIniciais(fullName, userEmail)
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl bg-[#111827] border border-gray-800 rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Cabeçalho */}
+        <div className="px-6 py-5 border-b border-gray-800 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-blue-600/20 border border-blue-500/30 text-blue-400 font-bold text-sm flex items-center justify-center shrink-0">
+              {iniciais}
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-white truncate">
+                {fullName.trim() || 'Meu perfil'}
+              </h2>
+              <p className="text-xs text-gray-400 truncate">{userEmail}</p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-xl text-gray-400 hover:text-white hover:bg-gray-800/60 transition-colors cursor-pointer"
+            aria-label="Fechar modal de perfil"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Abas */}
+        <div className="px-6 pt-4">
+          <div className="grid grid-cols-3 bg-[#0b0f19] p-1 rounded-2xl border border-gray-800/80 gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setAba('dados')
+                setErro(null)
+                setSucesso(null)
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                aba === 'dados'
+                  ? 'bg-[#1f2937] text-white shadow'
+                  : 'text-gray-400 hover:text-white'
+              }`}
+            >
+              <User className="w-3.5 h-3.5" /> Meus dados
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAba('seguranca')
+                setErro(null)
+                setSucesso(null)
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                aba === 'seguranca'
+                  ? 'bg-[#1f2937] text-white shadow'
+                  : 'text-gray-400 hover:text-white'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" /> Segurança
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAba('perigo')
+                setErro(null)
+                setSucesso(null)
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                aba === 'perigo'
+                  ? 'bg-red-500/15 text-red-300 border border-red-500/30'
+                  : 'text-gray-400 hover:text-red-300'
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" /> Conta & Dados
+            </button>
+          </div>
+        </div>
+
+        {/* Corpo rolável */}
+        <div className="p-6 overflow-y-auto space-y-4">
+          {erro && (
+            <div className="bg-red-500/10 border border-red-500/30 text-red-300 px-3.5 py-2.5 rounded-xl text-xs flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <span>{erro}</span>
+            </div>
+          )}
+
+          {sucesso && (
+            <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-3.5 py-2.5 rounded-xl text-xs flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span>{sucesso}</span>
+            </div>
+          )}
+
+          {/* ABA 1: DADOS PESSOAIS */}
+          {aba === 'dados' && (
+            <form onSubmit={handleSalvarDados} className="space-y-4">
+              {carregandoDados ? (
+                <div className="py-10 text-center text-xs text-gray-400">
+                  Carregando dados do perfil...
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        E-mail de acesso
+                      </label>
+                      <input
+                        type="email"
+                        value={userEmail}
+                        disabled
+                        className="w-full bg-[#0b0f19] border border-gray-800 rounded-xl px-3.5 py-2.5 text-gray-400 text-xs cursor-not-allowed"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Nome completo
+                      </label>
+                      <input
+                        type="text"
+                        value={fullName}
+                        onChange={(e) => setFullName(e.target.value)}
+                        placeholder="Como você gostaria de ser chamado"
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Telefone / WhatsApp
+                      </label>
+                      <input
+                        type="tel"
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value)}
+                        placeholder="(11) 99999-9999"
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Data de nascimento
+                      </label>
+                      <input
+                        type="date"
+                        value={birthDate}
+                        onChange={(e) => setBirthDate(e.target.value)}
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Endereço
+                      </label>
+                      <input
+                        type="text"
+                        value={address}
+                        onChange={(e) => setAddress(e.target.value)}
+                        placeholder="Rua, número e complemento (opcional)"
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Cidade
+                      </label>
+                      <input
+                        type="text"
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
+                        placeholder="Ex.: São Paulo"
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Estado (UF)
+                      </label>
+                      <select
+                        value={stateUf}
+                        onChange={(e) => setStateUf(e.target.value)}
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="">Não informado</option>
+                        {UFS_BRASIL.map((uf) => (
+                          <option key={uf} value={uf}>
+                            {uf}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        Moeda de preferência
+                      </label>
+                      <select
+                        value={preferredCurrency}
+                        onChange={(e) => setPreferredCurrency(e.target.value as PreferredCurrency)}
+                        className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                      >
+                        {MOEDAS_SUPORTADAS.map((m) => (
+                          <option key={m.code} value={m.code}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-gray-500">
+                    Todos os campos acima são opcionais e protegidos por Row Level Security (apenas
+                    sua conta tem acesso).
+                  </p>
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:bg-gray-800/60 transition-colors cursor-pointer"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={salvandoDados}
+                      className="px-4 py-2 rounded-xl text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {salvandoDados ? 'Salvando...' : 'Salvar alterações'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </form>
+          )}
+
+          {/* ABA 2: ALTERAR SENHA */}
+          {aba === 'seguranca' && (
+            <form onSubmit={handleAlterarSenha} className="space-y-4">
+              <p className="text-xs text-gray-400">
+                Defina uma nova senha de acesso para a conta{' '}
+                <span className="text-gray-200 font-medium">{userEmail}</span>.
+              </p>
+
+              <div>
+                <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                  Nova senha
+                </label>
+                <div className="relative">
+                  <input
+                    type={mostrarSenhas ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={novaSenha}
+                    onChange={(e) => setNovaSenha(e.target.value)}
+                    placeholder="Mínimo 6 caracteres"
+                    className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 pr-10 text-white text-xs focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setMostrarSenhas(!mostrarSenhas)}
+                    className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-200 cursor-pointer"
+                    aria-label="Mostrar ou ocultar senha"
+                  >
+                    {mostrarSenhas ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                  Confirmar nova senha
+                </label>
+                <input
+                  type={mostrarSenhas ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={confirmarNovaSenha}
+                  onChange={(e) => setConfirmarNovaSenha(e.target.value)}
+                  placeholder="Repita a nova senha"
+                  className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-xl text-xs font-medium text-gray-300 hover:bg-gray-800/60 transition-colors cursor-pointer"
+                >
+                  Fechar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoSenha}
+                  className="px-4 py-2 rounded-xl text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  {salvandoSenha ? 'Atualizando...' : 'Atualizar senha'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* ABA 3: ZONA DE PERIGO (RESETAR DADOS FINANCEIROS & EXCLUIR CONTA) */}
+          {aba === 'perigo' && (
+            <div className="space-y-4">
+              {/* Resetar dados financeiros */}
+              <div className="bg-amber-500/5 border border-amber-500/25 rounded-2xl p-4 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-amber-300 flex items-center gap-1.5">
+                      <RotateCcw className="w-4 h-4" /> Resetar dados financeiros
+                    </h3>
+                    <p className="text-xs text-gray-400 mt-1 leading-relaxed">
+                      Apaga todas as movimentações, contas, cartões, faturas, reservas, recorrências
+                      e previsões de orçamento, reiniciando com a carteira zerada e categorias
+                      padrão. <strong className="text-gray-200">Seu login e dados do perfil são mantidos.</strong>
+                    </p>
+                  </div>
+                </div>
+
+                {!confirmarResetAberto ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmarResetAberto(true)
+                      setConfirmarExclusaoAberto(false)
+                      setErro(null)
+                    }}
+                    className="px-3.5 py-2 rounded-xl text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 transition-colors cursor-pointer"
+                  >
+                    Resetar meus dados financeiros
+                  </button>
+                ) : (
+                  <div className="bg-[#0b0f19] border border-amber-500/30 rounded-xl p-3 space-y-2.5">
+                    <p className="text-xs text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      Digite <span className="font-bold">RESETAR</span> para confirmar:
+                    </p>
+                    <input
+                      type="text"
+                      value={textoReset}
+                      onChange={(e) => setTextoReset(e.target.value)}
+                      placeholder="RESETAR"
+                      className="w-full bg-[#111827] border border-gray-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmarResetAberto(false)
+                          setTextoReset('')
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs text-gray-400 hover:text-white cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={executandoReset || textoReset.trim().toUpperCase() !== 'RESETAR'}
+                        onClick={handleResetarDadosFinanceiros}
+                        className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-gray-950 transition-colors cursor-pointer"
+                      >
+                        {executandoReset ? 'Resetando...' : 'Confirmar reset'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Excluir conta permanentemente */}
+              <div className="bg-red-500/5 border border-red-500/25 rounded-2xl p-4 space-y-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-red-400 flex items-center gap-1.5">
+                    <Trash2 className="w-4 h-4" /> Excluir conta permanentemente
+                  </h3>
+                  <p className="text-xs text-gray-400 mt-1 leading-relaxed">
+                    Remove permanentemente seu acesso e apaga todos os seus dados pessoais e
+                    financeiros do banco de dados.{' '}
+                    <strong className="text-red-300">Esta ação não pode ser desfeita.</strong>
+                  </p>
+                </div>
+
+                {!confirmarExclusaoAberto ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmarExclusaoAberto(true)
+                      setConfirmarResetAberto(false)
+                      setErro(null)
+                    }}
+                    className="px-3.5 py-2 rounded-xl text-xs font-medium bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 transition-colors cursor-pointer"
+                  >
+                    Excluir minha conta
+                  </button>
+                ) : (
+                  <div className="bg-[#0b0f19] border border-red-500/30 rounded-xl p-3 space-y-2.5">
+                    <p className="text-xs text-red-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      Digite <span className="font-bold">EXCLUIR</span> para apagar sua conta:
+                    </p>
+                    <input
+                      type="text"
+                      value={textoExclusao}
+                      onChange={(e) => setTextoExclusao(e.target.value)}
+                      placeholder="EXCLUIR"
+                      className="w-full bg-[#111827] border border-gray-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-red-400"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmarExclusaoAberto(false)
+                          setTextoExclusao('')
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs text-gray-400 hover:text-white cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          executandoExclusao || textoExclusao.trim().toUpperCase() !== 'EXCLUIR'
+                        }
+                        onClick={handleExcluirConta}
+                        className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white transition-colors cursor-pointer"
+                      >
+                        {executandoExclusao ? 'Excluindo...' : 'Confirmar exclusão'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

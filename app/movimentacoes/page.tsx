@@ -1,0 +1,1634 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Sidebar from '@/app/components/Sidebar'
+import ModalNovaMovimentacao from '@/app/components/ModalNovaMovimentacao'
+import SeletorMesAno, { MESES_PT } from '@/app/components/SeletorMesAno'
+import { supabase } from '@/lib/supabase'
+import {
+  DbAccount,
+  DbBudgetCategory,
+  DbCardInvoice,
+  DbCreditCard,
+  DbTransaction,
+  TransactionStatus,
+  calcularSaldoRealConta,
+  formatarDataCurtaBR,
+  formatarMoedaBR,
+  getHojeISO,
+  isStatusEfetivado,
+  parseValorBR,
+} from '@/lib/monex-helpers'
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Edit3,
+  Plus,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react'
+
+function getTipoLabel(tx: DbTransaction): { label: string; colorClass: string } {
+  if (tx.payment_method === 'credito' && tx.kind === 'despesa') {
+    return { label: 'Crédito', colorClass: 'text-gray-300' }
+  }
+  switch (tx.kind) {
+    case 'receita':
+      return { label: 'Receita', colorClass: 'text-emerald-400' }
+    case 'despesa':
+      return { label: 'Despesa', colorClass: 'text-red-400' }
+    case 'transferencia':
+      return { label: 'Transferência', colorClass: 'text-blue-400' }
+    case 'pagamento_fatura':
+      return {
+        label: tx.notes === 'adiantamento' ? 'Adiant. Fatura' : 'Pag. Fatura',
+        colorClass: 'text-red-400',
+      }
+    case 'ajuste_saldo':
+      return {
+        label: 'Ajuste saldo',
+        colorClass: tx.status === 'recebido' ? 'text-emerald-400' : 'text-red-400',
+      }
+    case 'aporte_reserva':
+      return { label: 'Aporte reserva', colorClass: 'text-blue-400' }
+    case 'resgate_reserva':
+      return { label: 'Resgate reserva', colorClass: 'text-emerald-400' }
+    case 'transferencia_reserva':
+      return { label: 'Transf. reserva', colorClass: 'text-blue-400' }
+    case 'rendimento_reserva':
+      return { label: 'Rendimento', colorClass: 'text-emerald-400' }
+    case 'investimento':
+      return { label: 'Investimento', colorClass: 'text-purple-400' }
+    case 'reembolso_terceiro':
+      return { label: 'Reembolso', colorClass: 'text-sky-400' }
+    case 'credito_fatura':
+      return { label: 'Crédito fatura', colorClass: 'text-emerald-400' }
+  }
+}
+
+function getStatusInfo(
+  tx: DbTransaction,
+  mapaFaturas: Record<string, DbCardInvoice>
+): { label: string; colorClass: string } {
+  if (tx.payment_method === 'credito' && tx.kind === 'despesa') {
+    const inv = tx.invoice_id ? mapaFaturas[tx.invoice_id] : undefined
+    if (inv?.status === 'paga') {
+      return { label: 'Fatura paga', colorClass: 'text-emerald-400' }
+    }
+    return { label: 'Na fatura', colorClass: 'text-blue-400' }
+  }
+
+  switch (tx.status) {
+    case 'pago':
+      return { label: 'Pago', colorClass: 'text-emerald-400' }
+    case 'recebido':
+      return { label: 'Recebido', colorClass: 'text-emerald-400' }
+    case 'concluida':
+      return { label: 'Concluída', colorClass: 'text-blue-400' }
+    case 'pendente':
+      return { label: 'Pendente', colorClass: 'text-amber-400' }
+    case 'a_vencer':
+      return { label: 'A vencer', colorClass: 'text-amber-400' }
+    case 'a_receber':
+      return { label: 'A receber', colorClass: 'text-amber-400' }
+    case 'atrasado':
+      return { label: 'Atrasado', colorClass: 'text-red-400' }
+  }
+}
+
+export default function MovimentacoesPage() {
+  // Inicialização estática segura para cacheComponents do Next.js 16; ajustada no useEffect
+  const [mesSelecionado, setMesSelecionado] = useState(0)
+  const [anoSelecionado, setAnoSelecionado] = useState(2026)
+  const [periodoInicializado, setPeriodoInicializado] = useState(false)
+  const [filtrarTodosPeriodos, setFiltrarTodosPeriodos] = useState(false)
+
+  const [loading, setLoading] = useState(true)
+  const [salvando, setSalvando] = useState(false)
+  const [erroGeral, setErroGeral] = useState<string | null>(null)
+  const [feedbackToast, setFeedbackToast] = useState<string | null>(null)
+
+  const [transacoes, setTransacoes] = useState<DbTransaction[]>([])
+  const [contas, setContas] = useState<DbAccount[]>([])
+  const [cartoes, setCartoes] = useState<DbCreditCard[]>([])
+  const [faturas, setFaturas] = useState<DbCardInvoice[]>([])
+  const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
+
+  // Filtros
+  const [isModalOpen, setIsModalOpen] = useState(false)
+  const [filtroAba, setFiltroAba] = useState<'Todos' | 'Receitas' | 'Despesas' | 'Transferências'>(
+    'Todos'
+  )
+  const [busca, setBusca] = useState('')
+  const [filtroCategoriaId, setFiltroCategoriaId] = useState<string>('todas')
+  const [filtroContaCartao, setFiltroContaCartao] = useState<string>('todos')
+  const [filtroStatus, setFiltroStatus] = useState<'todos' | TransactionStatus>('todos')
+
+  // Paginação real
+  const [linhasPorPagina, setLinhasPorPagina] = useState(10)
+  const [paginaAtual, setPaginaAtual] = useState(1)
+
+  // Dropdowns abertos
+  const [openDropdown, setOpenDropdown] = useState<string | null>(null)
+
+  // Modal de edição / baixa / exclusão
+  const [txSelecionada, setTxSelecionada] = useState<DbTransaction | null>(null)
+  const [editDescricao, setEditDescricao] = useState('')
+  const [editValor, setEditValor] = useState('')
+  const [editData, setEditData] = useState('')
+  const [editAccountId, setEditAccountId] = useState('')
+  const [editCategoryId, setEditCategoryId] = useState('')
+  const [escopoAlteracao, setEscopoAlteracao] = useState<'este' | 'proximos'>('este')
+  const [isCriandoCategoriaEdit, setIsCriandoCategoriaEdit] = useState(false)
+  const [novaCatEditNome, setNovaCatEditNome] = useState('')
+  const [novaCatEditPaiId, setNovaCatEditPaiId] = useState('')
+  const [criandoCatEdit, setCriandoCatEdit] = useState(false)
+  const [confirmandoBaixaNegativa, setConfirmandoBaixaNegativa] = useState(false)
+
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  // Define mês/ano atual somente no cliente (evita erro unstable new Date() do Next 16)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const agora = new Date()
+      setMesSelecionado(agora.getMonth())
+      setAnoSelecionado(agora.getFullYear())
+      setPeriodoInicializado(true)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    function handleOutside(e: MouseEvent) {
+      const target = e.target as HTMLElement
+      if (!target.closest('[data-mov-dropdown="true"]')) {
+        setOpenDropdown(null)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    return () => document.removeEventListener('mousedown', handleOutside)
+  }, [])
+
+  const mostrarFeedback = (msg: string) => {
+    setFeedbackToast(msg)
+    window.setTimeout(() => {
+      setFeedbackToast((curr) => (curr === msg ? null : curr))
+    }, 3400)
+  }
+
+  const carregarDados = useCallback(async () => {
+    if (!supabase) {
+      setErroGeral('Supabase não configurado no .env.local.')
+      setLoading(false)
+      return
+    }
+    setErroGeral(null)
+
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) {
+      setLoading(false)
+      return
+    }
+
+    const [resTx, resContas, resCartoes, resFaturas, resCats] = await Promise.all([
+      supabase
+        .from('transactions')
+        .select('*')
+        .order('date', { ascending: false })
+        .order('created_at', { ascending: false }),
+      supabase.from('accounts').select('*'),
+      supabase.from('credit_cards').select('*'),
+      supabase.from('card_invoices').select('*'),
+      supabase
+        .from('budget_categories')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true }),
+    ])
+
+    if (resTx.error) setErroGeral(resTx.error.message)
+    else setTransacoes((resTx.data as DbTransaction[]) ?? [])
+
+    if (!resContas.error) setContas((resContas.data as DbAccount[]) ?? [])
+    if (!resCartoes.error) setCartoes((resCartoes.data as DbCreditCard[]) ?? [])
+    if (!resFaturas.error) setFaturas((resFaturas.data as DbCardInvoice[]) ?? [])
+    if (!resCats.error) setCategorias((resCats.data as DbBudgetCategory[]) ?? [])
+
+    setLoading(false)
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void carregarDados()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [carregarDados])
+
+  const mapaContas = useMemo(() => {
+    const m: Record<string, string> = {}
+    contas.forEach((c) => {
+      m[c.id] = c.name
+    })
+    return m
+  }, [contas])
+
+  const saldosContas = useMemo(() => {
+    const m: Record<string, number> = {}
+    contas.forEach((c) => {
+      m[c.id] = calcularSaldoRealConta(c, transacoes)
+    })
+    return m
+  }, [contas, transacoes])
+
+  const mapaCartoes = useMemo(() => {
+    const m: Record<string, string> = {}
+    cartoes.forEach((c) => {
+      m[c.id] = c.name
+    })
+    return m
+  }, [cartoes])
+
+  const mapaFaturas = useMemo(() => {
+    const m: Record<string, DbCardInvoice> = {}
+    faturas.forEach((f) => {
+      m[f.id] = f
+    })
+    return m
+  }, [faturas])
+
+  const mapaCategorias = useMemo(() => {
+    const m: Record<string, string> = {}
+    categorias.forEach((c) => {
+      m[c.id] = c.name
+    })
+    return m
+  }, [categorias])
+
+  // Lista hierárquica (Grupo -> Sublinha) igual ao ModalNovaMovimentacao para o modal de edição
+  const categoriasEdicao = useMemo(() => {
+    const secao = txSelecionada?.kind === 'receita' ? 'receita' : 'despesa'
+    const filtradas = categorias.filter(
+      (c) => !c.is_archived && c.section === secao && c.system_key !== 'cards_total'
+    )
+    const pais = filtradas.filter((c) => !c.parent_id)
+    const filhosPorPai: Record<string, DbBudgetCategory[]> = {}
+    filtradas.forEach((c) => {
+      if (c.parent_id) {
+        if (!filhosPorPai[c.parent_id]) filhosPorPai[c.parent_id] = []
+        filhosPorPai[c.parent_id].push(c)
+      }
+    })
+
+    const opcoes: { id: string; label: string; isChild: boolean }[] = []
+    pais.forEach((pai) => {
+      const filhos = filhosPorPai[pai.id] ?? []
+      opcoes.push({ id: pai.id, label: pai.name, isChild: false })
+      filhos.forEach((f) => {
+        opcoes.push({
+          id: f.id,
+          label: `${pai.name} → ${f.name}`,
+          isChild: true,
+        })
+      })
+    })
+
+    return { opcoes, pais }
+  }, [categorias, txSelecionada])
+
+  // Transações do período selecionado
+  const transacoesPeriodo = useMemo(() => {
+    if (!periodoInicializado) return []
+    if (filtrarTodosPeriodos) return transacoes
+    const prefixo = `${anoSelecionado}-${String(mesSelecionado + 1).padStart(2, '0')}`
+    return transacoes.filter((tx) => tx.date.startsWith(prefixo))
+  }, [transacoes, periodoInicializado, filtrarTodosPeriodos, anoSelecionado, mesSelecionado])
+
+  /**
+   * KPIs do período (REGRA REAL DE CAIXA):
+   * - Só conta valores EFETIVADOS (Pago / Recebido / Concluída).
+   * - Compras no crédito NÃO entram em Saídas (ainda não saiu dinheiro da conta).
+   * - Pagamento de fatura ENTRA em Saídas (saída real da conta bancária).
+   * - Itens "A receber" ou "Pendente/A vencer" NÃO entram até serem efetivados.
+   */
+  const kpis = useMemo(() => {
+    let entradas = 0
+    let saidas = 0
+
+    transacoesPeriodo.forEach((tx) => {
+      if (!isStatusEfetivado(tx.status)) return
+      const v = Number(tx.amount) || 0
+
+      // Compra no crédito nunca é saída de conta (só o pagamento_fatura é saída)
+      if (tx.payment_method === 'credito' && tx.kind === 'despesa') return
+
+      if (tx.kind === 'receita' || tx.kind === 'reembolso_terceiro' || tx.kind === 'resgate_reserva') {
+        entradas += v
+      } else if (tx.kind === 'ajuste_saldo') {
+        if (tx.status === 'recebido' || tx.notes === 'credito') entradas += v
+        else saidas += v
+      } else if (
+        tx.kind === 'despesa' ||
+        tx.kind === 'pagamento_fatura' ||
+        tx.kind === 'investimento' ||
+        tx.kind === 'aporte_reserva'
+      ) {
+        saidas += v
+      }
+    })
+
+    return { entradas, saidas, saldo: entradas - saidas }
+  }, [transacoesPeriodo])
+
+  const transacoesFiltradas = useMemo(() => {
+    const termo = busca.trim().toLowerCase()
+    return transacoesPeriodo.filter((tx) => {
+      if (filtroAba === 'Receitas') {
+        const ehRec =
+          tx.kind === 'receita' ||
+          tx.kind === 'reembolso_terceiro' ||
+          tx.kind === 'rendimento_reserva' ||
+          (tx.kind === 'ajuste_saldo' && tx.status === 'recebido')
+        if (!ehRec) return false
+      } else if (filtroAba === 'Despesas') {
+        const ehDesp =
+          tx.kind === 'despesa' ||
+          tx.kind === 'pagamento_fatura' ||
+          tx.kind === 'investimento' ||
+          (tx.kind === 'ajuste_saldo' && tx.status === 'pago')
+        if (!ehDesp) return false
+      } else if (filtroAba === 'Transferências') {
+        const ehTransf =
+          tx.kind === 'transferencia' ||
+          tx.kind === 'aporte_reserva' ||
+          tx.kind === 'resgate_reserva' ||
+          tx.kind === 'transferencia_reserva'
+        if (!ehTransf) return false
+      }
+
+      if (filtroCategoriaId !== 'todas' && tx.category_id !== filtroCategoriaId) {
+        return false
+      }
+
+      if (filtroContaCartao !== 'todos') {
+        if (filtroContaCartao.startsWith('card:')) {
+          const id = filtroContaCartao.replace('card:', '')
+          if (tx.card_id !== id) return false
+        } else if (filtroContaCartao.startsWith('acc:')) {
+          const id = filtroContaCartao.replace('acc:', '')
+          if (tx.account_id !== id && tx.destination_account_id !== id) return false
+        }
+      }
+
+      if (filtroStatus !== 'todos' && tx.status !== filtroStatus) {
+        return false
+      }
+
+      if (termo) {
+        const catNome = tx.category_id ? mapaCategorias[tx.category_id] || '' : ''
+        const contaNome = tx.account_id ? mapaContas[tx.account_id] || '' : ''
+        const cardNome = tx.card_id ? mapaCartoes[tx.card_id] || '' : ''
+        const texto = `${tx.description} ${catNome} ${contaNome} ${cardNome} ${tx.notes || ''}`.toLowerCase()
+        if (!texto.includes(termo)) return false
+      }
+
+      return true
+    })
+  }, [
+    transacoesPeriodo,
+    filtroAba,
+    filtroCategoriaId,
+    filtroContaCartao,
+    filtroStatus,
+    busca,
+    mapaCategorias,
+    mapaContas,
+    mapaCartoes,
+  ])
+
+  const totalPaginas = Math.max(1, Math.ceil(transacoesFiltradas.length / linhasPorPagina))
+  const paginaSegura = Math.min(paginaAtual, totalPaginas)
+  const itensPagina = useMemo(() => {
+    const ini = (paginaSegura - 1) * linhasPorPagina
+    return transacoesFiltradas.slice(ini, ini + linhasPorPagina)
+  }, [transacoesFiltradas, paginaSegura, linhasPorPagina])
+
+  const abrirDetalhesTx = (tx: DbTransaction) => {
+    setTxSelecionada(tx)
+    setEditDescricao(tx.description)
+    setEditValor(Number(tx.amount).toFixed(2).replace('.', ','))
+    setEditData(tx.date)
+    setEditAccountId(tx.account_id || '')
+    setEditCategoryId(tx.category_id || '')
+    setEscopoAlteracao('este')
+    setIsCriandoCategoriaEdit(false)
+    setNovaCatEditNome('')
+    setNovaCatEditPaiId('')
+    setConfirmandoBaixaNegativa(false)
+  }
+
+  const handleCriarCategoriaEdit = async () => {
+    if (!supabase || !txSelecionada || !novaCatEditNome.trim()) return
+    setCriandoCatEdit(true)
+    const {
+      data: { session },
+    } = await supabase.auth.getSession()
+    if (!session) {
+      setCriandoCatEdit(false)
+      return
+    }
+
+    const secao = txSelecionada.kind === 'receita' ? 'receita' : 'despesa'
+    const { data, error } = await supabase
+      .from('budget_categories')
+      .insert({
+        user_id: session.user.id,
+        section: secao,
+        name: novaCatEditNome.trim(),
+        parent_id: novaCatEditPaiId || null,
+        sort_order: 99,
+      })
+      .select('*')
+      .single()
+
+    setCriandoCatEdit(false)
+
+    if (error || !data) {
+      setErroGeral('Erro ao criar categoria: ' + (error?.message || ''))
+      return
+    }
+
+    const nova = data as DbBudgetCategory
+    setCategorias((prev) => [...prev, nova])
+    setEditCategoryId(nova.id)
+    setNovaCatEditNome('')
+    setNovaCatEditPaiId('')
+    setIsCriandoCategoriaEdit(false)
+    mostrarFeedback(`Categoria "${nova.name}" criada e selecionada!`)
+  }
+
+  const handleSalvarEdicao = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!supabase || !txSelecionada) return
+
+    const valorNum = parseValorBR(editValor)
+    if (!editDescricao.trim() || valorNum <= 0) return
+
+    setSalvando(true)
+    const ehCreditoCompra =
+      txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa'
+
+    const payloadComum: Record<string, unknown> = {
+      description: editDescricao.trim(),
+      amount: valorNum,
+    }
+    if (!ehCreditoCompra && editAccountId) {
+      payloadComum.account_id = editAccountId
+    }
+    if (
+      !ehCreditoCompra &&
+      (txSelecionada.kind === 'despesa' || txSelecionada.kind === 'receita')
+    ) {
+      payloadComum.category_id = editCategoryId || null
+    }
+
+    if (escopoAlteracao === 'proximos' && txSelecionada.recurring_rule_id) {
+      const { error } = await supabase
+        .from('transactions')
+        .update(payloadComum)
+        .eq('recurring_rule_id', txSelecionada.recurring_rule_id)
+        .gte('date', txSelecionada.date)
+
+      if (error) {
+        setErroGeral('Erro ao atualizar recorrência: ' + error.message)
+        setSalvando(false)
+        return
+      }
+    } else {
+      const { error } = await supabase
+        .from('transactions')
+        .update({
+          ...payloadComum,
+          date: editData,
+        })
+        .eq('id', txSelecionada.id)
+
+      if (error) {
+        setErroGeral('Erro ao atualizar movimentação: ' + error.message)
+        setSalvando(false)
+        return
+      }
+    }
+
+    setSalvando(false)
+    setTxSelecionada(null)
+    mostrarFeedback(
+      escopoAlteracao === 'proximos'
+        ? 'Movimentação atualizada para este e os próximos meses!'
+        : 'Movimentação atualizada com sucesso!'
+    )
+    await carregarDados()
+  }
+
+  const handleConfirmarBaixa = async (ignorarAlertaSaldo = false) => {
+    if (!supabase || !txSelecionada) return
+
+    const valorNum = parseValorBR(editValor)
+    const valorEfetivo = valorNum > 0 ? valorNum : Number(txSelecionada.amount) || 0
+    const contaAlvoId = editAccountId || txSelecionada.account_id || ''
+    const ehSaidaDeConta =
+      txSelecionada.kind === 'despesa' ||
+      txSelecionada.kind === 'investimento' ||
+      txSelecionada.kind === 'transferencia'
+    const saldoContaAlvo = contaAlvoId ? saldosContas[contaAlvoId] ?? 0 : 0
+
+    if (
+      !ignorarAlertaSaldo &&
+      ehSaidaDeConta &&
+      contaAlvoId &&
+      valorEfetivo > saldoContaAlvo
+    ) {
+      setConfirmandoBaixaNegativa(true)
+      return
+    }
+
+    setConfirmandoBaixaNegativa(false)
+    setSalvando(true)
+    const novoStatus: TransactionStatus =
+      txSelecionada.kind === 'receita' || txSelecionada.kind === 'reembolso_terceiro'
+        ? 'recebido'
+        : txSelecionada.kind === 'transferencia'
+        ? 'concluida'
+        : 'pago'
+
+    const hojeIso = getHojeISO()
+    // Ao dar baixa (Pago/Recebido), atualiza a data para a data efetiva do pagamento (hoje, salvo se o usuário alterou manualmente o campo Data)
+    const dataEfetiva =
+      editData && editData !== txSelecionada.date ? editData : hojeIso
+    const updatePayload: Record<string, unknown> = {
+      status: novoStatus,
+      paid_date: dataEfetiva,
+      description: editDescricao.trim() || txSelecionada.description,
+      date: dataEfetiva,
+    }
+    if (valorNum > 0) updatePayload.amount = valorNum
+    if (editAccountId) updatePayload.account_id = editAccountId
+    if (txSelecionada.kind === 'despesa' || txSelecionada.kind === 'receita') {
+      updatePayload.category_id = editCategoryId || null
+    }
+
+    const { error } = await supabase
+      .from('transactions')
+      .update(updatePayload)
+      .eq('id', txSelecionada.id)
+
+    setSalvando(false)
+    if (error) {
+      setErroGeral('Erro ao confirmar baixa: ' + error.message)
+      return
+    }
+    setTxSelecionada(null)
+    mostrarFeedback('Movimentação efetivada e saldo da conta atualizado!')
+    await carregarDados()
+  }
+
+  const handleEstornarParaPendente = async () => {
+    if (!supabase || !txSelecionada) return
+    setSalvando(true)
+    const statusReverso: TransactionStatus =
+      txSelecionada.kind === 'receita' || txSelecionada.kind === 'reembolso_terceiro'
+        ? 'a_receber'
+        : 'pendente'
+
+    const { error } = await supabase
+      .from('transactions')
+      .update({
+        status: statusReverso,
+        paid_date: null,
+      })
+      .eq('id', txSelecionada.id)
+
+    setSalvando(false)
+    if (error) {
+      setErroGeral('Erro ao estornar movimentação: ' + error.message)
+      return
+    }
+
+    setTxSelecionada(null)
+    mostrarFeedback(
+      statusReverso === 'a_receber'
+        ? 'Recebimento estornado para "A receber" • saldo da conta atualizado!'
+        : 'Pagamento estornado para "Pendente" • saldo devolvido à conta!'
+    )
+    await carregarDados()
+  }
+
+  const handleExcluirTx = async () => {
+    if (!supabase || !txSelecionada) return
+    setSalvando(true)
+
+    let error = null
+    if (escopoAlteracao === 'proximos' && txSelecionada.recurring_rule_id) {
+      const [resDel, resRule] = await Promise.all([
+        supabase
+          .from('transactions')
+          .delete()
+          .eq('recurring_rule_id', txSelecionada.recurring_rule_id)
+          .gte('date', txSelecionada.date),
+        supabase
+          .from('recurring_rules')
+          .update({
+            is_active: false,
+            end_date: txSelecionada.date,
+          })
+          .eq('id', txSelecionada.recurring_rule_id),
+      ])
+      error = resDel.error || resRule.error
+    } else if (escopoAlteracao === 'proximos' && txSelecionada.installment_group_id) {
+      const res = await supabase
+        .from('transactions')
+        .delete()
+        .eq('installment_group_id', txSelecionada.installment_group_id)
+        .gte('date', txSelecionada.date)
+      error = res.error
+    } else {
+      const res = await supabase.from('transactions').delete().eq('id', txSelecionada.id)
+      error = res.error
+    }
+
+    if (error) {
+      setSalvando(false)
+      setErroGeral('Erro ao excluir movimentação: ' + error.message)
+      return
+    }
+
+    // Se excluiu um pagamento/adiantamento de fatura, ressincroniza card_invoices no banco
+    if (txSelecionada.kind === 'pagamento_fatura' && txSelecionada.invoice_id) {
+      const { data: restantes } = await supabase
+        .from('transactions')
+        .select('amount, notes')
+        .eq('invoice_id', txSelecionada.invoice_id)
+        .eq('kind', 'pagamento_fatura')
+
+      const totalPagoRestante = (restantes ?? [])
+        .filter((r) => r.notes !== 'adiantamento')
+        .reduce((acc, r) => acc + Number(r.amount || 0), 0)
+
+      await supabase
+        .from('card_invoices')
+        .update({
+          paid_amount: totalPagoRestante,
+          status: totalPagoRestante > 0 ? 'parcial' : 'aberta',
+          paid_at: totalPagoRestante > 0 ? getHojeISO() : null,
+        })
+        .eq('id', txSelecionada.invoice_id)
+    }
+
+    setSalvando(false)
+    setTxSelecionada(null)
+    mostrarFeedback('Movimentação excluída do banco com sucesso!')
+    await carregarDados()
+  }
+
+  const getLabelContaOuCartao = (tx: DbTransaction): string => {
+    if (tx.payment_method === 'credito' && tx.card_id) {
+      return `${mapaCartoes[tx.card_id] || 'Cartão'} • Crédito`
+    }
+    if (tx.kind === 'transferencia' && tx.account_id && tx.destination_account_id) {
+      return `${mapaContas[tx.account_id] || 'Conta'} → ${
+        mapaContas[tx.destination_account_id] || 'Conta'
+      }`
+    }
+    if (tx.account_id) {
+      return `${mapaContas[tx.account_id] || 'Conta'} • Conta`
+    }
+    if (tx.card_id) {
+      return mapaCartoes[tx.card_id] || 'Cartão'
+    }
+    return '—'
+  }
+
+  const inicioContagem =
+    transacoesFiltradas.length === 0 ? 0 : (paginaSegura - 1) * linhasPorPagina + 1
+  const fimContagem = Math.min(paginaSegura * linhasPorPagina, transacoesFiltradas.length)
+
+  return (
+    <div ref={containerRef} className="min-h-screen lg:h-screen bg-[#0b0f19] text-white flex flex-col lg:flex-row lg:overflow-hidden">
+      {/* Sidebar Flutuante / Nav Mobile */}
+      <Sidebar />
+
+      {/* Conteúdo Principal */}
+      <main className="flex-1 pt-3 pb-24 lg:pt-5 lg:pb-4 px-3.5 sm:px-5 lg:overflow-hidden flex flex-col min-w-0">
+        <div className="flex flex-col lg:h-full">
+          {/* Cabeçalho */}
+          <header className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2.5 mb-3 shrink-0">
+            <div>
+              <h1 className="text-xl font-bold">Movimentações</h1>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Acompanhe tudo que entrou, saiu ou foi transferido.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsModalOpen(true)}
+              className="bg-blue-600 hover:bg-blue-500 text-white px-3.5 py-2 rounded-xl font-medium text-xs transition-colors shadow-lg shadow-blue-600/20 cursor-pointer"
+            >
+              + Nova movimentação
+            </button>
+          </header>
+
+          {erroGeral && (
+            <div className="mb-3 bg-red-500/10 border border-red-500/30 text-red-300 px-3.5 py-2 rounded-xl text-xs flex items-center justify-between shrink-0">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                {erroGeral}
+              </span>
+              <button
+                type="button"
+                onClick={() => setErroGeral(null)}
+                className="text-red-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Cards de Resumo Superiores (somente movimentações efetivadas no caixa) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 mb-3 shrink-0">
+            <div className="bg-[#111827] border border-gray-800/80 p-3.5 rounded-2xl shadow-sm">
+              <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">
+                Entradas (recebidas)
+              </span>
+              <h3 className="text-lg font-bold text-emerald-400 mt-0.5 tabular-nums">
+                {formatarMoedaBR(kpis.entradas)}
+              </h3>
+            </div>
+            <div className="bg-[#111827] border border-gray-800/80 p-3.5 rounded-2xl shadow-sm">
+              <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">
+                Saídas (pagas)
+              </span>
+              <h3 className="text-lg font-bold text-red-400 mt-0.5 tabular-nums">
+                {formatarMoedaBR(kpis.saidas)}
+              </h3>
+            </div>
+            <div className="bg-[#111827] border border-gray-800/80 p-3.5 rounded-2xl shadow-sm">
+              <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">
+                Saldo do período
+              </span>
+              <h3
+                className={`text-lg font-bold mt-0.5 tabular-nums ${
+                  kpis.saldo >= 0 ? 'text-emerald-400' : 'text-red-400'
+                }`}
+              >
+                {kpis.saldo >= 0 ? '+ ' : '- '}
+                {formatarMoedaBR(Math.abs(kpis.saldo))}
+              </h3>
+            </div>
+          </div>
+
+          {/* Barra de Filtros */}
+          <div className="bg-[#111827] border border-gray-800/80 p-2.5 rounded-2xl flex items-center justify-between gap-3 mb-3 shrink-0">
+            <div className="flex items-center gap-3 flex-1 min-w-0">
+              <div className="flex bg-[#1f2937]/60 p-1 rounded-xl shrink-0">
+                {(['Todos', 'Receitas', 'Despesas', 'Transferências'] as const).map((aba) => (
+                  <button
+                    key={aba}
+                    type="button"
+                    onClick={() => {
+                      setFiltroAba(aba)
+                      setPaginaAtual(1)
+                    }}
+                    className={`px-3 py-1 text-xs font-medium rounded-lg transition-all cursor-pointer ${
+                      filtroAba === aba
+                        ? 'bg-blue-600 text-white shadow-md'
+                        : 'text-gray-400 hover:text-white'
+                    }`}
+                  >
+                    {aba}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative flex-1 max-w-xs">
+                <Search className="w-3.5 h-3.5 text-gray-500 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={busca}
+                  onChange={(e) => {
+                    setBusca(e.target.value)
+                    setPaginaAtual(1)
+                  }}
+                  placeholder="Buscar movimentação..."
+                  className="w-full bg-[#1f2937]/60 border border-gray-700/60 rounded-xl px-3 py-1.5 pl-8 text-white text-xs focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setFiltrarTodosPeriodos((prev) => !prev)
+                  setPaginaAtual(1)
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                  filtrarTodosPeriodos
+                    ? 'bg-blue-600/20 border-blue-500/50 text-blue-300'
+                    : 'bg-[#1f2937]/60 border-gray-700/60 text-gray-400 hover:text-white'
+                }`}
+              >
+                Todos os meses
+              </button>
+
+              {!filtrarTodosPeriodos && (
+                <SeletorMesAno
+                  mes={mesSelecionado}
+                  ano={anoSelecionado}
+                  onChange={(novoMes, novoAno) => {
+                    setMesSelecionado(novoMes)
+                    setAnoSelecionado(novoAno)
+                    setPaginaAtual(1)
+                  }}
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Bloco da Tabela */}
+          <div className="bg-[#111827] border border-gray-800/80 rounded-2xl flex-1 min-h-0 flex flex-col justify-between overflow-hidden">
+            <div className="overflow-y-auto flex-1 min-h-0 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full">
+              <table className="w-full text-left border-collapse">
+                <thead className="sticky top-0 bg-[#111827] z-20 border-b border-gray-800">
+                  <tr className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">
+                    <th className="py-2.5 px-4">Data</th>
+                    <th className="py-2.5 px-4">Descrição</th>
+
+                    {/* Filtro Categoria */}
+                    <th className="py-2.5 px-4 relative" data-mov-dropdown="true">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenDropdown(openDropdown === 'colCat' ? null : 'colCat')
+                        }
+                        className={`flex items-center gap-1 cursor-pointer hover:text-white ${
+                          filtroCategoriaId !== 'todas' ? 'text-blue-400' : ''
+                        }`}
+                      >
+                        Categoria <ChevronDown className="w-3 h-3" />
+                      </button>
+
+                      {openDropdown === 'colCat' && (
+                        <div className="absolute left-4 top-full mt-1 w-52 max-h-56 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 normal-case font-normal">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFiltroCategoriaId('todas')
+                              setOpenDropdown(null)
+                              setPaginaAtual(1)
+                            }}
+                            className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
+                          >
+                            Todas as categorias
+                          </button>
+                          {categorias
+                            .filter((c) => c.system_key !== 'cards_total')
+                            .map((c) => (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => {
+                                  setFiltroCategoriaId(c.id)
+                                  setOpenDropdown(null)
+                                  setPaginaAtual(1)
+                                }}
+                                className={`w-full text-left px-3 py-1.5 text-xs cursor-pointer ${
+                                  filtroCategoriaId === c.id
+                                    ? 'bg-blue-600/25 text-blue-400 font-medium'
+                                    : 'text-gray-200 hover:bg-gray-700'
+                                }`}
+                              >
+                                {c.name}
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                    </th>
+
+                    {/* Filtro Conta / Cartão */}
+                    <th className="py-2.5 px-4 relative" data-mov-dropdown="true">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenDropdown(openDropdown === 'colConta' ? null : 'colConta')
+                        }
+                        className={`flex items-center gap-1 cursor-pointer hover:text-white ${
+                          filtroContaCartao !== 'todos' ? 'text-blue-400' : ''
+                        }`}
+                      >
+                        Conta / Cartão <ChevronDown className="w-3 h-3" />
+                      </button>
+
+                      {openDropdown === 'colConta' && (
+                        <div className="absolute left-4 top-full mt-1 w-52 max-h-56 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 normal-case font-normal">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFiltroContaCartao('todos')
+                              setOpenDropdown(null)
+                              setPaginaAtual(1)
+                            }}
+                            className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
+                          >
+                            Todas contas e cartões
+                          </button>
+                          {contas.map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => {
+                                setFiltroContaCartao(`acc:${c.id}`)
+                                setOpenDropdown(null)
+                                setPaginaAtual(1)
+                              }}
+                              className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
+                            >
+                              Conta: {c.name}
+                            </button>
+                          ))}
+                          {cartoes.map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => {
+                                setFiltroContaCartao(`card:${c.id}`)
+                                setOpenDropdown(null)
+                                setPaginaAtual(1)
+                              }}
+                              className="w-full text-left px-3 py-1.5 text-xs text-blue-300 hover:bg-gray-700 cursor-pointer"
+                            >
+                              Cartão: {c.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </th>
+
+                    {/* Filtro Tipo / Status */}
+                    <th className="py-2.5 px-4 relative" data-mov-dropdown="true">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenDropdown(openDropdown === 'colStatus' ? null : 'colStatus')
+                        }
+                        className={`flex items-center gap-1 cursor-pointer hover:text-white ${
+                          filtroStatus !== 'todos' ? 'text-blue-400' : ''
+                        }`}
+                      >
+                        Tipo / Status <ChevronDown className="w-3 h-3" />
+                      </button>
+
+                      {openDropdown === 'colStatus' && (
+                        <div className="absolute left-4 top-full mt-1 w-44 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 normal-case font-normal">
+                          {(
+                            [
+                              { v: 'todos', l: 'Todos os status' },
+                              { v: 'pago', l: 'Pago' },
+                              { v: 'recebido', l: 'Recebido' },
+                              { v: 'pendente', l: 'Pendente' },
+                              { v: 'a_vencer', l: 'A vencer' },
+                              { v: 'a_receber', l: 'A receber' },
+                              { v: 'atrasado', l: 'Atrasado' },
+                              { v: 'concluida', l: 'Concluída' },
+                            ] as const
+                          ).map((st) => (
+                            <button
+                              key={st.v}
+                              type="button"
+                              onClick={() => {
+                                setFiltroStatus(st.v)
+                                setOpenDropdown(null)
+                                setPaginaAtual(1)
+                              }}
+                              className={`w-full text-left px-3 py-1.5 text-xs cursor-pointer ${
+                                filtroStatus === st.v
+                                  ? 'bg-blue-600/25 text-blue-400 font-medium'
+                                  : 'text-gray-200 hover:bg-gray-700'
+                              }`}
+                            >
+                              {st.l}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </th>
+
+                    <th className="py-2.5 px-4 text-right">Valor</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-800/50 text-xs">
+                  {loading || !periodoInicializado ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 text-center text-gray-500">
+                        Carregando movimentações do Supabase...
+                      </td>
+                    </tr>
+                  ) : itensPagina.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-14 text-center text-gray-500">
+                        <p className="text-xs font-medium text-gray-400">
+                          Nenhuma movimentação encontrada para{' '}
+                          {filtrarTodosPeriodos
+                            ? 'os filtros selecionados'
+                            : `${MESES_PT[mesSelecionado]} de ${anoSelecionado}`}
+                          .
+                        </p>
+                        <p className="text-[11px] text-gray-500 mt-1">
+                          Clique em &ldquo;+ Nova movimentação&rdquo; para lançar seu primeiro registro real.
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    itensPagina.map((tx) => {
+                      const ehCreditoCompra =
+                        tx.payment_method === 'credito' && tx.kind === 'despesa'
+                      const tipoInfo = getTipoLabel(tx)
+                      const statusInfo = getStatusInfo(tx, mapaFaturas)
+                      const efetivado = isStatusEfetivado(tx.status)
+
+                      // Regras visuais de cor:
+                      // - Compra no crédito: BRANCO (não saiu da conta ainda)
+                      // - Pagamento de fatura / Despesa paga / Investimento pago: VERMELHO (- R$)
+                      // - Receita recebida / Reembolso recebido / Resgate / Ajuste positivo: VERDE (+ R$)
+                      // - Pendente / A receber / Transferência neutra: BRANCO / CINZA suave
+                      const ehSaidaCaixa =
+                        !ehCreditoCompra &&
+                        (tx.kind === 'despesa' ||
+                          tx.kind === 'pagamento_fatura' ||
+                          tx.kind === 'investimento' ||
+                          tx.kind === 'aporte_reserva' ||
+                          (tx.kind === 'ajuste_saldo' && tx.status === 'pago'))
+
+                      const ehEntradaCaixa =
+                        tx.kind === 'receita' ||
+                        tx.kind === 'reembolso_terceiro' ||
+                        tx.kind === 'resgate_reserva' ||
+                        tx.kind === 'rendimento_reserva' ||
+                        (tx.kind === 'ajuste_saldo' && tx.status === 'recebido')
+
+                      let corValor = 'text-white'
+                      let prefixo = ''
+                      if (ehCreditoCompra) {
+                        corValor = 'text-white'
+                        prefixo = ''
+                      } else if (ehSaidaCaixa) {
+                        corValor = efetivado ? 'text-red-400' : 'text-gray-300'
+                        prefixo = '- '
+                      } else if (ehEntradaCaixa) {
+                        corValor = efetivado ? 'text-emerald-400' : 'text-gray-300'
+                        prefixo = '+ '
+                      }
+
+                      const categoriaExibida =
+                        ehCreditoCompra || tx.kind === 'pagamento_fatura'
+                          ? 'Cartão / Fatura'
+                          : tx.category_id
+                          ? mapaCategorias[tx.category_id] || '—'
+                          : '—'
+
+                      return (
+                        <tr
+                          key={tx.id}
+                          onClick={() => abrirDetalhesTx(tx)}
+                          className="hover:bg-gray-800/40 transition-colors cursor-pointer"
+                        >
+                          <td className="py-2.5 px-4 text-gray-400 tabular-nums">
+                            {formatarDataCurtaBR(tx.date)}
+                          </td>
+                          <td className="py-2.5 px-4 font-medium text-white">
+                            {tx.description}
+                            {tx.installment_total && tx.installment_total > 1 && (
+                              <span className="ml-2 text-[10px] text-gray-400 bg-gray-800 px-1.5 py-0.5 rounded">
+                                {tx.installment_number}/{tx.installment_total}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-gray-300">{categoriaExibida}</td>
+                          <td className="py-2.5 px-4 text-gray-300">
+                            {getLabelContaOuCartao(tx)}
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <span className={tipoInfo.colorClass}>{tipoInfo.label}</span>
+                            <span className="text-gray-500"> • </span>
+                            <span className={`${statusInfo.colorClass} font-medium`}>
+                              {statusInfo.label}
+                            </span>
+                          </td>
+                          <td className={`py-2.5 px-4 text-right font-semibold tabular-nums ${corValor}`}>
+                            {prefixo}
+                            {formatarMoedaBR(Number(tx.amount))}
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Rodapé da Tabela */}
+            <footer className="px-4 py-2.5 bg-[#111827] border-t border-gray-800/80 flex justify-between items-center text-xs text-gray-400 shrink-0">
+              <div>
+                <span>Verde: entrou na conta • Vermelho: saiu da conta • Branco: crédito/neutro ou pendente</span>
+              </div>
+
+              <div className="flex items-center gap-5">
+                <div className="relative" data-mov-dropdown="true">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOpenDropdown(openDropdown === 'linhas' ? null : 'linhas')
+                    }
+                    className="flex items-center gap-2 bg-[#1f2937]/50 px-3 py-1 rounded-xl border border-gray-700/50 text-gray-300 hover:border-gray-500 transition-colors cursor-pointer"
+                  >
+                    <span>Linhas por página: {linhasPorPagina}</span>
+                    <ChevronDown className="w-3 h-3 text-gray-400" />
+                  </button>
+
+                  {openDropdown === 'linhas' && (
+                    <div className="absolute bottom-full mb-1 right-0 w-36 bg-[#1f2937] border border-gray-700 rounded-xl shadow-xl overflow-hidden z-20">
+                      {[10, 20, 30, 50].map((num) => (
+                        <button
+                          key={num}
+                          type="button"
+                          onClick={() => {
+                            setLinhasPorPagina(num)
+                            setPaginaAtual(1)
+                            setOpenDropdown(null)
+                          }}
+                          className={`w-full text-left px-3.5 py-2 text-xs hover:bg-gray-700 transition-colors cursor-pointer ${
+                            linhasPorPagina === num
+                              ? 'bg-blue-600/30 text-blue-400 font-medium'
+                              : 'text-gray-300'
+                          }`}
+                        >
+                          {num} linhas
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <span className="tabular-nums">
+                  {inicioContagem}–{fimContagem} de {transacoesFiltradas.length}
+                </span>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={paginaSegura <= 1}
+                    onClick={() => setPaginaAtual((p) => Math.max(1, p - 1))}
+                    className="p-1 rounded-lg hover:bg-gray-800 text-gray-400 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <span className="px-2.5 py-0.5 bg-blue-600 text-white rounded-lg font-medium tabular-nums">
+                    {paginaSegura} / {totalPaginas}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={paginaSegura >= totalPaginas}
+                    onClick={() => setPaginaAtual((p) => Math.min(totalPaginas, p + 1))}
+                    className="p-1 rounded-lg hover:bg-gray-800 text-gray-300 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </footer>
+          </div>
+        </div>
+      </main>
+
+      {/* Toast */}
+      {feedbackToast && (
+        <div className="fixed bottom-5 right-5 z-50 bg-[#111827] border border-emerald-500/40 text-gray-100 px-4 py-2.5 rounded-xl shadow-2xl flex items-center gap-2 text-xs">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>{feedbackToast}</span>
+        </div>
+      )}
+
+      {/* Modal de Nova Movimentação */}
+      <ModalNovaMovimentacao
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        onSuccess={(msg) => {
+          mostrarFeedback(msg || 'Movimentação salva!')
+          carregarDados()
+        }}
+      />
+
+      {/* Modal de Detalhes / Editar / Baixa / Excluir */}
+      {txSelecionada && (
+        <div
+          onClick={() => setTxSelecionada(null)}
+          className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#111827] border border-gray-800 rounded-3xl w-full max-w-md p-6 shadow-2xl"
+          >
+            <div className="flex justify-between items-start mb-4">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Edit3 className="w-4 h-4 text-blue-400" />
+                  Editar movimentação
+                </h2>
+                <p className="text-[11px] text-gray-400 mt-0.5">
+                  {getTipoLabel(txSelecionada).label} •{' '}
+                  {getStatusInfo(txSelecionada, mapaFaturas).label}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTxSelecionada(null)}
+                className="text-gray-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSalvarEdicao} className="space-y-3.5">
+              <div>
+                <label className="block text-[11px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                  Descrição
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editDescricao}
+                  onChange={(e) => setEditDescricao(e.target.value)}
+                  className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                    Valor (R$)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editValor}
+                    onChange={(e) => setEditValor(e.target.value)}
+                    className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                    Data
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={editData}
+                    onChange={(e) => setEditData(e.target.value)}
+                    className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-blue-500 cursor-pointer"
+                  />
+                </div>
+              </div>
+
+              {/* Permite trocar a Conta Bancária usada (exceto compras no crédito) */}
+              {!(txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa') &&
+                txSelecionada.account_id !== null && (
+                  <div className="relative" data-mov-dropdown="true">
+                    <label className="block text-[11px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                      Conta bancária
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenDropdown(openDropdown === 'editAcc' ? null : 'editAcc')
+                      }
+                      className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3.5 py-2 text-white text-xs flex items-center justify-between cursor-pointer hover:border-gray-600"
+                    >
+                      <span className="truncate">
+                        {editAccountId
+                          ? `${mapaContas[editAccountId] || 'Conta'} (Saldo: ${formatarMoedaBR(
+                              saldosContas[editAccountId] ?? 0
+                            )})`
+                          : 'Selecione a conta'}
+                      </span>
+                      <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                    </button>
+
+                    {openDropdown === 'editAcc' && (
+                      <div className="absolute left-0 right-0 mt-1 max-h-44 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30">
+                        {contas
+                          .filter((c) => !c.is_archived)
+                          .map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => {
+                                setEditAccountId(c.id)
+                                setConfirmandoBaixaNegativa(false)
+                                setOpenDropdown(null)
+                              }}
+                              className={`w-full text-left px-3.5 py-2 text-xs cursor-pointer flex justify-between gap-2 ${
+                                editAccountId === c.id
+                                  ? 'bg-blue-600/25 text-blue-400 font-medium'
+                                  : 'text-gray-200 hover:bg-gray-700'
+                              }`}
+                            >
+                              <span className="truncate">{c.name}</span>
+                              <span className="text-[10px] text-gray-400 tabular-nums shrink-0">
+                                {formatarMoedaBR(saldosContas[c.id] ?? 0)}
+                              </span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {/* Permite trocar a Categoria / Linha do Orçamento (Despesa não-crédito ou Receita) */}
+              {!(txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa') &&
+                (txSelecionada.kind === 'despesa' || txSelecionada.kind === 'receita') && (
+                  <div data-mov-dropdown="true">
+                    <label className="block text-[11px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                      Categoria / Linha do Orçamento
+                    </label>
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenDropdown(openDropdown === 'editCat' ? null : 'editCat')
+                          }
+                          className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3.5 py-2 text-white text-xs flex items-center justify-between cursor-pointer hover:border-gray-600"
+                        >
+                          <span className="truncate">
+                            {categoriasEdicao.opcoes.find((o) => o.id === editCategoryId)?.label ||
+                              (editCategoryId
+                                ? mapaCategorias[editCategoryId] || 'Selecione'
+                                : 'Sem categoria')}
+                          </span>
+                          <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                        </button>
+
+                        {openDropdown === 'editCat' && (
+                          <div className="absolute left-0 right-0 mt-1 max-h-52 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-600 [&::-webkit-scrollbar-thumb]:rounded-full">
+                            {categoriasEdicao.opcoes.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  setEditCategoryId(opt.id)
+                                  setOpenDropdown(null)
+                                }}
+                                className={`w-full text-left px-3.5 py-2 text-xs transition-colors cursor-pointer ${
+                                  opt.isChild ? 'pl-6' : 'font-medium'
+                                } ${
+                                  editCategoryId === opt.id
+                                    ? 'bg-blue-600/25 text-blue-400'
+                                    : 'text-gray-200 hover:bg-gray-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setIsCriandoCategoriaEdit((prev) => !prev)}
+                        className="bg-gray-800 hover:bg-gray-700 text-blue-400 px-3 rounded-xl text-xs font-medium border border-gray-700 transition-colors flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Nova
+                      </button>
+                    </div>
+
+                    {isCriandoCategoriaEdit && (
+                      <div className="mt-2 bg-[#0d1322] border border-blue-500/30 rounded-xl p-3 space-y-2">
+                        <p className="text-[11px] font-semibold text-blue-300">
+                          Criar nova linha/sublinha no Orçamento (
+                          {txSelecionada.kind === 'receita' ? 'Receita' : 'Despesa'})
+                        </p>
+                        <input
+                          type="text"
+                          value={novaCatEditNome}
+                          onChange={(e) => setNovaCatEditNome(e.target.value)}
+                          placeholder="Nome (ex: Copasa, Pets, Bônus...)"
+                          className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
+                        />
+                        <div className="relative" data-mov-dropdown="true">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenDropdown(
+                                openDropdown === 'editNovaCatPai' ? null : 'editNovaCatPai'
+                              )
+                            }
+                            className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-200 flex items-center justify-between cursor-pointer"
+                          >
+                            <span className="truncate">
+                              {novaCatEditPaiId
+                                ? `Sublinha de: ${
+                                    categoriasEdicao.pais.find((p) => p.id === novaCatEditPaiId)
+                                      ?.name
+                                  }`
+                                : 'Linha principal (sem grupo pai)'}
+                            </span>
+                            <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                          </button>
+                          {openDropdown === 'editNovaCatPai' && (
+                            <div className="absolute left-0 right-0 mt-1 max-h-40 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-lg shadow-xl py-1 z-40">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNovaCatEditPaiId('')
+                                  setOpenDropdown(null)
+                                }}
+                                className="w-full text-left px-3 py-1.5 text-xs text-gray-300 hover:bg-gray-700 cursor-pointer"
+                              >
+                                Linha principal (sem grupo pai)
+                              </button>
+                              {categoriasEdicao.pais.map((p) => (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setNovaCatEditPaiId(p.id)
+                                    setOpenDropdown(null)
+                                  }}
+                                  className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
+                                >
+                                  Sublinha de: {p.name}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsCriandoCategoriaEdit(false)
+                              setNovaCatEditNome('')
+                              setNovaCatEditPaiId('')
+                            }}
+                            className="px-2.5 py-1 text-[11px] text-gray-400 hover:text-white cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={criandoCatEdit || !novaCatEditNome.trim()}
+                            onClick={handleCriarCategoriaEdit}
+                            className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                          >
+                            {criandoCatEdit ? 'Criando...' : 'Adicionar'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {(txSelecionada.recurring_rule_id || txSelecionada.installment_group_id) && (
+                <div className="bg-[#1f2937]/50 border border-gray-700/60 p-3 rounded-xl space-y-1.5 text-xs">
+                  <span className="text-[11px] font-medium text-gray-300 block">
+                    Aplicar alteração/exclusão em:
+                  </span>
+                  <div className="flex gap-4">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        checked={escopoAlteracao === 'este'}
+                        onChange={() => setEscopoAlteracao('este')}
+                      />
+                      <span>Só este mês</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        checked={escopoAlteracao === 'proximos'}
+                        onChange={() => setEscopoAlteracao('proximos')}
+                      />
+                      <span>Este e os próximos</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* Baixa rápida OU Estorno para Pendente / A receber */}
+              {!(txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa') &&
+                !isStatusEfetivado(txSelecionada.status) && (
+                  <>
+                    {confirmandoBaixaNegativa ? (
+                      <div className="bg-amber-500/15 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-200 space-y-2">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                          <p className="text-[11px]">
+                            A conta <strong>{mapaContas[editAccountId] || 'selecionada'}</strong> tem saldo de{' '}
+                            <strong>{formatarMoedaBR(saldosContas[editAccountId] ?? 0)}</strong> e ficará negativa ao confirmar este pagamento. Deseja prosseguir mesmo assim?
+                          </p>
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmandoBaixaNegativa(false)}
+                            className="px-2.5 py-1 bg-gray-800 hover:bg-gray-700 text-gray-200 rounded-lg text-[11px] cursor-pointer"
+                          >
+                            Voltar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={salvando}
+                            onClick={() => handleConfirmarBaixa(true)}
+                            className="px-3 py-1 bg-amber-500 hover:bg-amber-400 text-gray-950 font-bold rounded-lg text-[11px] cursor-pointer"
+                          >
+                            Confirmar mesmo assim
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={salvando}
+                        onClick={() => handleConfirmarBaixa(false)}
+                        className="w-full bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/35 text-emerald-400 py-2 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Marcar como{' '}
+                        {txSelecionada.kind === 'receita' ||
+                        txSelecionada.kind === 'reembolso_terceiro'
+                          ? 'Recebido'
+                          : 'Pago'}
+                      </button>
+                    )}
+                  </>
+                )}
+
+              {!(txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa') &&
+                isStatusEfetivado(txSelecionada.status) &&
+                (txSelecionada.kind === 'despesa' ||
+                  txSelecionada.kind === 'receita' ||
+                  txSelecionada.kind === 'reembolso_terceiro' ||
+                  txSelecionada.kind === 'investimento' ||
+                  txSelecionada.kind === 'transferencia') && (
+                  <button
+                    type="button"
+                    disabled={salvando}
+                    onClick={handleEstornarParaPendente}
+                    className="w-full bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 py-2 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {txSelecionada.kind === 'receita' ||
+                    txSelecionada.kind === 'reembolso_terceiro'
+                      ? 'Estornar (voltar para A receber)'
+                      : 'Estornar (voltar para Pendente)'}
+                  </button>
+                )}
+
+              <div className="flex gap-2.5 pt-3 border-t border-gray-800">
+                <button
+                  type="button"
+                  disabled={salvando}
+                  onClick={handleExcluirTx}
+                  className="px-3.5 py-2.5 bg-red-500/15 hover:bg-red-500/25 text-red-400 rounded-xl text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Excluir
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTxSelecionada(null)}
+                  className="flex-1 bg-gray-800 hover:bg-gray-700 text-white font-medium py-2.5 rounded-xl text-xs cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvando}
+                  className="flex-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-medium py-2.5 rounded-xl text-xs cursor-pointer"
+                >
+                  {salvando ? 'Salvando...' : 'Salvar'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
