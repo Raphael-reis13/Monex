@@ -459,4 +459,37 @@ export function calcularResumoFaturaCiclo(params: {
   }
 }
 
+/**
+ * Calcula o limite disponível atual de um cartão de crédito:
+ * - Compras à vista e parceladas (`!tx.recurring_rule_id`): TODAS as parcelas (inclusive futuras)
+ *   comprometem o limite imediatamente, assim como no cartão real.
+ * - Assinaturas / recorrências (`Boolean(tx.recurring_rule_id)`): somente cobranças já ocorridas
+ *   (`tx.date <= hojeIso`) comprometem o limite hoje; meses futuros projetados NÃO comem limite.
+ * - Estornos (`credito_fatura`) e pagamentos/adiantamentos (`pagamento_fatura`) liberam limite.
+ */
+export function calcularLimiteDisponivelCartao(
+  card: DbCreditCard,
+  transactions: DbTransaction[],
+  hojeIso?: string
+): number {
+  let comprometido = 0
+
+  transactions.forEach((tx) => {
+    if (tx.card_id !== card.id) return
+
+    if (tx.kind === 'despesa') {
+      // Assinaturas/recorrências futuras são apenas previsão e não comprometem o limite hoje
+      if (tx.recurring_rule_id && hojeIso && tx.date > hojeIso) {
+        return
+      }
+      comprometido += Number(tx.amount) || 0
+    } else if (tx.kind === 'credito_fatura' || tx.kind === 'pagamento_fatura') {
+      comprometido -= Number(tx.amount) || 0
+    }
+  })
+
+  return Math.max(0, Number((Number(card.credit_limit) - Math.max(0, comprometido)).toFixed(2)))
+}
+
+
 

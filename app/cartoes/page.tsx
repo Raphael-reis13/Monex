@@ -12,6 +12,7 @@ import {
   DbCreditCard,
   DbTransaction,
   adicionarMeses,
+  calcularLimiteDisponivelCartao,
   calcularPeriodoFatura,
   calcularSaldoRealConta,
   formatarDataCurtaBR,
@@ -431,20 +432,9 @@ export default function CartoesPage() {
 
   const calcularLimiteDisponivel = useCallback(
     (card: DbCreditCard): number => {
-      // Calcula o limite comprometido 100% pelas transações reais (sem depender de paid_amount stale)
-      let comprometido = 0
-      transacoes.forEach((tx) => {
-        if (tx.card_id !== card.id) return
-        if (tx.kind === 'despesa') {
-          comprometido += Number(tx.amount)
-        } else if (tx.kind === 'credito_fatura' || tx.kind === 'pagamento_fatura') {
-          comprometido -= Number(tx.amount)
-        }
-      })
-
-      return Math.max(0, Number(card.credit_limit) - Math.max(0, comprometido))
+      return calcularLimiteDisponivelCartao(card, transacoes, hojeIso || undefined)
     },
-    [transacoes]
+    [transacoes, hojeIso]
   )
 
   const mesRef1To12 = mesSelecionado + 1

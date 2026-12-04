@@ -8,6 +8,7 @@ import {
   DbCreditCard,
   DbTransaction,
   adicionarMeses,
+  calcularLimiteDisponivelCartao,
   calcularPeriodoFatura,
   calcularSaldoRealConta,
   formatarMoedaBR,
@@ -55,6 +56,7 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
   const [cartoes, setCartoes] = useState<DbCreditCard[]>([])
   const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
   const [transacoesSaldo, setTransacoesSaldo] = useState<DbTransaction[]>([])
+  const [hojeRefIso, setHojeRefIso] = useState('')
   const [confirmandoSaldoNegativo, setConfirmandoSaldoNegativo] = useState(false)
   const [carregandoDados, setCarregandoDados] = useState(false)
 
@@ -136,7 +138,9 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
         .order('sort_order', { ascending: true }),
       supabase
         .from('transactions')
-        .select('id, kind, amount, status, payment_method, account_id, destination_account_id, card_id, notes'),
+        .select(
+          'id, kind, amount, date, status, payment_method, account_id, destination_account_id, card_id, recurring_rule_id, notes'
+        ),
     ])
 
     const listaContas = (resContas.data as DbAccount[]) ?? []
@@ -172,6 +176,7 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
       const hoje = new Date()
       const hojeIso = getHojeISO()
       setErro(null)
+      setHojeRefIso(hojeIso)
       setData(hojeIso)
       setFaturaManualMes(hoje.getMonth() + 1)
       setFaturaManualAno(hoje.getFullYear())
@@ -252,18 +257,14 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
   const limitesCartoes = useMemo(() => {
     const mapa: Record<string, number> = {}
     cartoes.forEach((card) => {
-      let comprometido = 0
-      transacoesSaldo.forEach((tx) => {
-        if (tx.card_id !== card.id) return
-        if (tx.kind === 'despesa') comprometido += Number(tx.amount) || 0
-        else if (tx.kind === 'credito_fatura' || tx.kind === 'pagamento_fatura') {
-          comprometido -= Number(tx.amount) || 0
-        }
-      })
-      mapa[card.id] = Math.max(0, Number(card.credit_limit) - Math.max(0, comprometido))
+      mapa[card.id] = calcularLimiteDisponivelCartao(
+        card,
+        transacoesSaldo,
+        hojeRefIso || undefined
+      )
     })
     return mapa
-  }, [cartoes, transacoesSaldo])
+  }, [cartoes, transacoesSaldo, hojeRefIso])
 
   if (!isOpen) return null
 

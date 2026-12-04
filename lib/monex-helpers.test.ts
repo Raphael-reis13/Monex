@@ -5,6 +5,7 @@ import {
   DbCreditCard,
   DbTransaction,
   adicionarMeses,
+  calcularLimiteDisponivelCartao,
   calcularPeriodoFatura,
   calcularResumoFaturaCiclo,
   calcularSaldoMesOrcamento,
@@ -350,6 +351,76 @@ describe('Monex — Resumo de Fatura (Terceiros + Adiantamentos + Estornos + Pag
     expect(resumo.suaParteEstimada).toBe(390)
     expect(resumo.pagamentos).toBe(390)
     expect(resumo.saldoAPagar).toBe(0)
+  })
+
+  it('limite disponível desconta TODAS as parcelas de compra parcelada, mas ignora meses futuros de assinatura recorrente', () => {
+    const card = criarCartao({ id: 'card-c6', credit_limit: 5000 })
+    const hoje = '2026-12-04'
+
+    const txs: DbTransaction[] = [
+      // Compra parcelada em 3x de R$ 400 (total R$ 1.200) -> bloqueia os R$ 1.200 inteiros hoje
+      criarTx({
+        id: 'p1',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        amount: 400,
+        date: '2026-12-01',
+        installment_number: 1,
+        installment_total: 3,
+      }),
+      criarTx({
+        id: 'p2',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        amount: 400,
+        date: '2027-01-01',
+        installment_number: 2,
+        installment_total: 3,
+      }),
+      criarTx({
+        id: 'p3',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        amount: 400,
+        date: '2027-02-01',
+        installment_number: 3,
+        installment_total: 3,
+      }),
+      // Assinatura recorrente (R$ 50/mês): cobrança já ocorrida em 02/12 entra; futuras (02/01 e 02/02) NÃO entram!
+      criarTx({
+        id: 'r1',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        amount: 50,
+        date: '2026-12-02',
+        recurring_rule_id: 'rule-netflix',
+      }),
+      criarTx({
+        id: 'r2',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        amount: 50,
+        date: '2027-01-02',
+        recurring_rule_id: 'rule-netflix',
+      }),
+      criarTx({
+        id: 'r3',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        amount: 50,
+        date: '2027-02-02',
+        recurring_rule_id: 'rule-netflix',
+      }),
+    ]
+
+    // 5000 - 1200 (parcelado) - 50 (assinatura já cobrada) = 3750 (os R$ 100 futuros da assinatura NÃO descontam!)
+    expect(calcularLimiteDisponivelCartao(card, txs, hoje)).toBe(3750)
   })
 })
 
