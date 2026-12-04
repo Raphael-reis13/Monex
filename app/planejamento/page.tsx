@@ -9,6 +9,7 @@ import {
   DbBudgetCategory,
   DbCardInvoice,
   DbCreditCard,
+  DbReserve,
   DbTransaction,
   TransactionStatus,
   adicionarMeses,
@@ -116,6 +117,7 @@ export default function PlanejamentoPage() {
   const [faturas, setFaturas] = useState<DbCardInvoice[]>([])
   const [transacoes, setTransacoes] = useState<DbTransaction[]>([])
   const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
+  const [reservas, setReservas] = useState<DbReserve[]>([])
 
   // Filtros
   const [filtroTipo, setFiltroTipo] = useState<'Todos' | TipoCompromisso>('Todos')
@@ -209,7 +211,7 @@ export default function PlanejamentoPage() {
       return
     }
 
-    const [resContas, resCartoes, resFaturas, resTx, resCats] = await Promise.all([
+    const [resContas, resCartoes, resFaturas, resTx, resCats, resRes] = await Promise.all([
       supabase
         .from('accounts')
         .select('*')
@@ -232,6 +234,7 @@ export default function PlanejamentoPage() {
         .eq('is_archived', false)
         .order('sort_order', { ascending: true })
         .order('name', { ascending: true }),
+      supabase.from('reserves').select('*'),
     ])
 
     if (resContas.error) setErroGeral(resContas.error.message)
@@ -241,6 +244,7 @@ export default function PlanejamentoPage() {
     if (!resFaturas.error) setFaturas((resFaturas.data as DbCardInvoice[]) ?? [])
     if (!resTx.error) setTransacoes((resTx.data as DbTransaction[]) ?? [])
     if (!resCats.error) setCategorias((resCats.data as DbBudgetCategory[]) ?? [])
+    if (!resRes.error) setReservas((resRes.data as DbReserve[]) ?? [])
 
     setLoading(false)
   }, [])
@@ -256,6 +260,14 @@ export default function PlanejamentoPage() {
     })
     return m
   }, [contas])
+
+  const mapaReservas = useMemo(() => {
+    const m: Record<string, string> = {}
+    reservas.forEach((r) => {
+      m[r.id] = r.name
+    })
+    return m
+  }, [reservas])
 
   const saldosContas = useMemo(() => {
     const m: Record<string, number> = {}
@@ -329,15 +341,26 @@ export default function PlanejamentoPage() {
       const tipo: TipoCompromisso = ehReceber ? 'Receita' : 'Despesa'
 
       let status: StatusCompromisso
-      if (tx.status === 'pago' || tx.status === 'concluida') {
+      if (tx.status === 'pago') {
         status = 'Pago'
       } else if (tx.status === 'recebido') {
         status = 'Recebido'
+      } else if (tx.status === 'concluida') {
+        status = ehReceber ? 'Recebido' : 'Pago'
       } else if (tx.status === 'pendente') {
         status = 'Pendente'
       } else {
         status = calcularStatusAutomatico(tx.date, direcao, hojeIso)
       }
+
+      const nomeConta = tx.account_id ? mapaContas[tx.account_id] || 'Conta' : 'Sem conta'
+      const nomeReserva = tx.reserve_id ? mapaReservas[tx.reserve_id] || 'Reserva' : null
+      const vinculoLabel =
+        tx.kind === 'aporte_reserva' && nomeReserva
+          ? `${nomeConta} → ${nomeReserva}`
+          : tx.kind === 'resgate_reserva' && nomeReserva
+          ? `${nomeReserva} → ${nomeConta}`
+          : nomeConta
 
       const valor = Number(tx.amount) || 0
       lista.push({
@@ -351,7 +374,7 @@ export default function PlanejamentoPage() {
         saldoRestante: isStatusEfetivado(tx.status) ? 0 : valor,
         status,
         origem: tx.recurring_rule_id ? 'Recorrente' : 'Avulso',
-        vinculo: tx.account_id ? mapaContas[tx.account_id] || 'Conta' : 'Sem conta',
+        vinculo: vinculoLabel,
         tx,
       })
     })
@@ -471,6 +494,7 @@ export default function PlanejamentoPage() {
     faturas,
     hojeIso,
     mapaContas,
+    mapaReservas,
     mapaFaturasPorId,
   ])
 
@@ -768,16 +792,22 @@ export default function PlanejamentoPage() {
       return
     }
 
-    // Compromisso normal (`transactions`): atualiza status + data efetiva da baixa!
+    // Compromisso normal (`transactions`): atualiza status + valor + data efetiva da baixa!
     if (compromissoSelecionado.tx) {
       const tx = compromissoSelecionado.tx
-      const novoStatus: TransactionStatus =
-        compromissoSelecionado.direcao === 'A receber' ? 'recebido' : 'pago'
+      const ehReserva = tx.kind === 'aporte_reserva' || tx.kind === 'resgate_reserva'
+      const novoStatus: TransactionStatus = ehReserva
+        ? 'concluida'
+        : compromissoSelecionado.direcao === 'A receber'
+        ? 'recebido'
+        : 'pago'
+      const valorFinal = valorInformado > 0 ? valorInformado : Number(tx.amount)
 
       const { error } = await supabase
         .from('transactions')
         .update({
           status: novoStatus,
+          amount: valorFinal,
           date: dataEfetiva,
           paid_date: dataEfetiva,
           account_id: contaBaixaId || tx.account_id,
@@ -791,10 +821,16 @@ export default function PlanejamentoPage() {
       }
 
       setCompromissoSelecionado(null)
+      const acaoTexto =
+        tx.kind === 'aporte_reserva'
+          ? 'efetivado na reserva'
+          : tx.kind === 'resgate_reserva'
+          ? 'resgatado para a conta'
+          : novoStatus === 'recebido'
+          ? 'marcado como Recebido'
+          : 'marcado como Pago'
       mostrarFeedback(
-        `"${tx.description}" marcado como ${
-          novoStatus === 'recebido' ? 'Recebido' : 'Pago'
-        } em ${formatarDataCurtaBR(dataEfetiva)} • saldo real atualizado!`
+        `"${tx.description}" ${acaoTexto} em ${formatarDataCurtaBR(dataEfetiva)} • saldos atualizados!`
       )
       await carregarDados()
     }

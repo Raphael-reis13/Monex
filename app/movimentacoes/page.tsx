@@ -546,7 +546,8 @@ export default function MovimentacoesPage() {
     const ehSaidaDeConta =
       txSelecionada.kind === 'despesa' ||
       txSelecionada.kind === 'investimento' ||
-      txSelecionada.kind === 'transferencia'
+      txSelecionada.kind === 'transferencia' ||
+      txSelecionada.kind === 'aporte_reserva'
     const saldoContaAlvo = contaAlvoId ? saldosContas[contaAlvoId] ?? 0 : 0
 
     if (
@@ -564,7 +565,9 @@ export default function MovimentacoesPage() {
     const novoStatus: TransactionStatus =
       txSelecionada.kind === 'receita' || txSelecionada.kind === 'reembolso_terceiro'
         ? 'recebido'
-        : txSelecionada.kind === 'transferencia'
+        : txSelecionada.kind === 'transferencia' ||
+          txSelecionada.kind === 'aporte_reserva' ||
+          txSelecionada.kind === 'resgate_reserva'
         ? 'concluida'
         : 'pago'
 
@@ -603,8 +606,12 @@ export default function MovimentacoesPage() {
     if (!supabase || !txSelecionada) return
     setSalvando(true)
     const statusReverso: TransactionStatus =
-      txSelecionada.kind === 'receita' || txSelecionada.kind === 'reembolso_terceiro'
+      txSelecionada.kind === 'receita' ||
+      txSelecionada.kind === 'reembolso_terceiro' ||
+      txSelecionada.kind === 'resgate_reserva'
         ? 'a_receber'
+        : txSelecionada.kind === 'aporte_reserva'
+        ? 'a_vencer'
         : 'pendente'
 
     const { error } = await supabase

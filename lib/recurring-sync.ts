@@ -203,6 +203,8 @@ export async function sincronizarRecorrenciasContinuas(userId: string): Promise<
               })
             }
           } else {
+            const ehEntrada =
+              primaria.kind === 'receita' || primaria.kind === 'resgate_reserva'
             novosEmConta.push({
               user_id: userId,
               kind: primaria.kind,
@@ -210,10 +212,11 @@ export async function sincronizarRecorrenciasContinuas(userId: string): Promise<
               amount: Number(primaria.amount),
               date: dataOcorrencia,
               paid_date: null,
-              status: primaria.kind === 'receita' ? 'a_receber' : 'a_vencer',
+              status: ehEntrada ? 'a_receber' : 'a_vencer',
               payment_method: primaria.payment_method,
               account_id: primaria.account_id,
               category_id: primaria.category_id,
+              reserve_id: primaria.reserve_id,
               recurring_rule_id: rule.id,
               show_in_planning: true,
               notes: primaria.notes,

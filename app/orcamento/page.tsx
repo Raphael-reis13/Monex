@@ -9,11 +9,13 @@ import {
   DbBudgetCategory,
   DbCardInvoice,
   DbCreditCard,
+  DbReserve,
   DbTransaction,
   TransactionStatus,
   adicionarMeses,
   calcularPeriodoFatura,
   calcularSaldoRealConta,
+  calcularSaldoReserva,
   formatarDataCurtaBR,
   formatarMoedaBR,
   getDatasFatura,
@@ -148,6 +150,7 @@ export default function OrcamentoPage() {
   const [transacoes, setTransacoes] = useState<DbTransaction[]>([])
   const [cartoes, setCartoes] = useState<DbCreditCard[]>([])
   const [faturas, setFaturas] = useState<DbCardInvoice[]>([])
+  const [reservas, setReservas] = useState<DbReserve[]>([])
 
   // Grupos expandidos
   const [gruposExpandidos, setGruposExpandidos] = useState<Record<string, boolean>>({})
@@ -165,7 +168,8 @@ export default function OrcamentoPage() {
   const [celulaSelecionada, setCelulaSelecionada] = useState<{
     categoryId: string
     categoryName: string
-    section: 'receita' | 'despesa'
+    section: 'receita' | 'despesa' | 'aporte_reserva' | 'resgate_reserva'
+    reserveId?: string
     mesIdx: number // 0..11
     txValor: number
     estAtual: number
@@ -176,15 +180,17 @@ export default function OrcamentoPage() {
   const [lancValor, setLancValor] = useState('')
   const [lancData, setLancData] = useState('')
   const [lancContaId, setLancContaId] = useState('')
-  const [lancFrequencia, setLancFrequencia] = useState<'unico' | 'ateDez' | 'continuo'>('unico')
+  const [lancFrequencia, setLancFrequencia] = useState<'unico' | 'ateDez' | 'qtd' | 'continuo'>('unico')
+  const [lancQtdMeses, setLancQtdMeses] = useState('6')
   const [isLancContaOpen, setIsLancContaOpen] = useState(false)
   // Campos da aba "Teto / meta"
   const [editEstValor, setEditEstValor] = useState('')
   const [aplicarRestoAno, setAplicarRestoAno] = useState(false)
-  // Confirmação de baixa com escolha de conta, data e alerta de saldo insuficiente
+  // Confirmação de baixa com escolha de conta, valor, data e alerta de saldo insuficiente
   const [txParaBaixarCelula, setTxParaBaixarCelula] = useState<DbTransaction | null>(null)
   const [baixaCelulaContaId, setBaixaCelulaContaId] = useState('')
   const [baixaCelulaData, setBaixaCelulaData] = useState('')
+  const [baixaCelulaValor, setBaixaCelulaValor] = useState('')
   const [isBaixaCelulaContaOpen, setIsBaixaCelulaContaOpen] = useState(false)
 
   // MODAL 3: Ação rápida de Pagamento/Adiantamento de Fatura de Cartão ao clicar na célula de Cartões
@@ -262,7 +268,7 @@ export default function OrcamentoPage() {
       return
     }
 
-    const [resContas, resCats, resEst, resTx, resCards, resInv] = await Promise.all([
+    const [resContas, resCats, resEst, resTx, resCards, resInv, resRes] = await Promise.all([
       supabase
         .from('accounts')
         .select('*')
@@ -285,6 +291,11 @@ export default function OrcamentoPage() {
         .eq('is_archived', false)
         .order('created_at', { ascending: true }),
       supabase.from('card_invoices').select('*'),
+      supabase
+        .from('reserves')
+        .select('*')
+        .eq('is_archived', false)
+        .order('created_at', { ascending: true }),
     ])
 
     if (!resContas.error) setContas((resContas.data as DbAccount[]) ?? [])
@@ -311,6 +322,7 @@ export default function OrcamentoPage() {
     if (!resTx.error) setTransacoes((resTx.data as DbTransaction[]) ?? [])
     if (!resCards.error) setCartoes((resCards.data as DbCreditCard[]) ?? [])
     if (!resInv.error) setFaturas((resInv.data as DbCardInvoice[]) ?? [])
+    if (!resRes.error) setReservas((resRes.data as DbReserve[]) ?? [])
 
     setLoading(false)
   }, [anoSelecionado])
@@ -349,6 +361,22 @@ export default function OrcamentoPage() {
     })
     return m
   }, [contas, transacoes])
+
+  const mapaReservas = useMemo(() => {
+    const m: Record<string, DbReserve> = {}
+    reservas.forEach((r) => {
+      m[r.id] = r
+    })
+    return m
+  }, [reservas])
+
+  const saldosReservas = useMemo(() => {
+    const m: Record<string, number> = {}
+    reservas.forEach((r) => {
+      m[r.id] = calcularSaldoReserva(r.id, transacoes)
+    })
+    return m
+  }, [reservas, transacoes])
 
   // Mapa de estimativas manuais: estMap[category_id][mesIdx 0..11] = valor
   const mapaEstimativas = useMemo(() => {
@@ -709,10 +737,20 @@ export default function OrcamentoPage() {
     const receitas = montarSecao('receita')
     const despesas = montarSecao('despesa')
 
-    // Reservas & Investimentos reais do ano selecionado (sem pontinhos!)
+    // Reservas & Investimentos reais + previstos do ano selecionado, com sublinhas por reserva
     const aportes = Array(12).fill(0)
+    const aportesPendenteMes = Array(12).fill(false)
     const resgates = Array(12).fill(0)
+    const resgatesPendenteMes = Array(12).fill(false)
     const investimentos = Array(12).fill(0)
+
+    const aportesPorReserva: Record<string, { valores: number[]; pendenteMes: boolean[] }> = {}
+    const resgatesPorReserva: Record<string, { valores: number[]; pendenteMes: boolean[] }> = {}
+    reservas.forEach((r) => {
+      aportesPorReserva[r.id] = { valores: Array(12).fill(0), pendenteMes: Array(12).fill(false) }
+      resgatesPorReserva[r.id] = { valores: Array(12).fill(0), pendenteMes: Array(12).fill(false) }
+    })
+
     const prefixoAno = `${anoSelecionado}-`
 
     transacoes.forEach((tx) => {
@@ -720,11 +758,37 @@ export default function OrcamentoPage() {
       const mIdx = Number(tx.date.split('-')[1]) - 1
       if (mIdx < 0 || mIdx > 11) return
       const val = Number(tx.amount) || 0
+      const ehPend = !isStatusEfetivado(tx.status)
 
-      if (tx.kind === 'aporte_reserva') aportes[mIdx] += val
-      else if (tx.kind === 'resgate_reserva') resgates[mIdx] += val
-      else if (tx.kind === 'investimento') investimentos[mIdx] += val
+      if (tx.kind === 'aporte_reserva') {
+        aportes[mIdx] += val
+        if (ehPend) aportesPendenteMes[mIdx] = true
+        if (tx.reserve_id && aportesPorReserva[tx.reserve_id]) {
+          aportesPorReserva[tx.reserve_id].valores[mIdx] += val
+          if (ehPend) aportesPorReserva[tx.reserve_id].pendenteMes[mIdx] = true
+        }
+      } else if (tx.kind === 'resgate_reserva') {
+        resgates[mIdx] += val
+        if (ehPend) resgatesPendenteMes[mIdx] = true
+        if (tx.reserve_id && resgatesPorReserva[tx.reserve_id]) {
+          resgatesPorReserva[tx.reserve_id].valores[mIdx] += val
+          if (ehPend) resgatesPorReserva[tx.reserve_id].pendenteMes[mIdx] = true
+        }
+      } else if (tx.kind === 'investimento') {
+        investimentos[mIdx] += val
+      }
     })
+
+    const aportesSubitens = reservas.map((r) => ({
+      reserve: r,
+      valores: aportesPorReserva[r.id]?.valores || Array(12).fill(0),
+      pendenteMes: aportesPorReserva[r.id]?.pendenteMes || Array(12).fill(false),
+    }))
+    const resgatesSubitens = reservas.map((r) => ({
+      reserve: r,
+      valores: resgatesPorReserva[r.id]?.valores || Array(12).fill(0),
+      pendenteMes: resgatesPorReserva[r.id]?.pendenteMes || Array(12).fill(false),
+    }))
 
     const totalReceitasMes = Array.from({ length: 12 }, (_, m) =>
       receitas.reduce((acc, l) => acc + (l.valores[m] || 0), 0)
@@ -753,7 +817,15 @@ export default function OrcamentoPage() {
     return {
       receitas,
       despesas,
-      reservas: { aportes, resgates, investimentos },
+      reservas: {
+        aportes,
+        aportesPendenteMes,
+        aportesSubitens,
+        resgates,
+        resgatesPendenteMes,
+        resgatesSubitens,
+        investimentos,
+      },
       totalReceitasMes,
       totalDespesasMes,
       saldoMes,
@@ -769,6 +841,7 @@ export default function OrcamentoPage() {
     subitensCartoesAdiantamentos,
     combinarCelulas,
     transacoes,
+    reservas,
     anoSelecionado,
   ])
 
@@ -780,6 +853,18 @@ export default function OrcamentoPage() {
   const pendentesDaCelulaSelecionada = useMemo(() => {
     if (!celulaSelecionada) return []
     const prefixo = `${anoSelecionado}-${String(celulaSelecionada.mesIdx + 1).padStart(2, '0')}`
+    if (
+      celulaSelecionada.section === 'aporte_reserva' ||
+      celulaSelecionada.section === 'resgate_reserva'
+    ) {
+      return transacoes.filter(
+        (tx) =>
+          tx.kind === celulaSelecionada.section &&
+          tx.reserve_id === celulaSelecionada.reserveId &&
+          tx.date.startsWith(prefixo) &&
+          !isStatusEfetivado(tx.status)
+      )
+    }
     return transacoes.filter(
       (tx) =>
         tx.category_id === celulaSelecionada.categoryId &&
@@ -894,7 +979,44 @@ export default function OrcamentoPage() {
     setLancData(montarDataDiaNoMes(anoSelecionado, mesIdx + 1, diaPadrao))
     setLancContaId(contas[0]?.id || '')
     setLancFrequencia('unico')
+    setLancQtdMeses('6')
     setEditEstValor(estAtual > 0 ? estAtual.toFixed(2).replace('.', ',') : '')
+    setAplicarRestoAno(false)
+    setIsLancContaOpen(false)
+    setTxParaBaixarCelula(null)
+    setIsBaixaCelulaContaOpen(false)
+  }
+
+  // Abre modal de lançamento/efetivação ao clicar em célula de Aporte ou Resgate de uma reserva específica
+  const abrirModalCelulaReserva = (
+    reserve: DbReserve,
+    section: 'aporte_reserva' | 'resgate_reserva',
+    mesIdx: number,
+    txValor: number
+  ) => {
+    const diaPadrao =
+      anoSelecionado === anoCorrenteReal && mesIdx === mesCorrenteIdxReal && hojeIso
+        ? Number(hojeIso.split('-')[2])
+        : 10
+    setCelulaSelecionada({
+      categoryId: reserve.id,
+      categoryName: reserve.name,
+      section,
+      reserveId: reserve.id,
+      mesIdx,
+      txValor,
+      estAtual: 0,
+    })
+    setAbaModalCelula('lancar')
+    setLancDescricao(
+      section === 'aporte_reserva' ? `Aporte • ${reserve.name}` : `Resgate • ${reserve.name}`
+    )
+    setLancValor('')
+    setLancData(montarDataDiaNoMes(anoSelecionado, mesIdx + 1, diaPadrao))
+    setLancContaId(reserve.linked_account_id || contas[0]?.id || '')
+    setLancFrequencia('unico')
+    setLancQtdMeses('6')
+    setEditEstValor('')
     setAplicarRestoAno(false)
     setIsLancContaOpen(false)
     setTxParaBaixarCelula(null)
@@ -914,25 +1036,34 @@ export default function OrcamentoPage() {
     setIsPagarCardContaOpen(false)
   }
 
-  // Inicia a confirmação de baixa (permite escolher banco, data e alerta de saldo insuficiente)
+  // Inicia a confirmação de baixa (permite escolher banco, valor, data e alerta de saldo insuficiente)
   const iniciarBaixaPendenteDaCelula = (tx: DbTransaction) => {
     setTxParaBaixarCelula(tx)
     setBaixaCelulaContaId(tx.account_id || contas[0]?.id || '')
     setBaixaCelulaData(getHojeISO())
+    setBaixaCelulaValor(Number(tx.amount || 0).toFixed(2).replace('.', ','))
     setIsBaixaCelulaContaOpen(false)
   }
 
   // Confirma a baixa de uma transação pendente direto do modal da célula do Orçamento!
   const handleConfirmarBaixaCelula = async () => {
     if (!supabase || !txParaBaixarCelula) return
+    const valorNum = parseValorBR(baixaCelulaValor)
+    const valorFinal = valorNum > 0 ? valorNum : Number(txParaBaixarCelula.amount)
     setSalvando(true)
     const tx = txParaBaixarCelula
     const dataEfetiva = baixaCelulaData || getHojeISO()
-    const novoStatus: TransactionStatus = tx.kind === 'receita' ? 'recebido' : 'pago'
+    const novoStatus: TransactionStatus =
+      tx.kind === 'aporte_reserva' || tx.kind === 'resgate_reserva'
+        ? 'concluida'
+        : tx.kind === 'receita'
+        ? 'recebido'
+        : 'pago'
     const { error } = await supabase
       .from('transactions')
       .update({
         status: novoStatus,
+        amount: valorFinal,
         date: dataEfetiva,
         paid_date: dataEfetiva,
         account_id: baixaCelulaContaId || tx.account_id,
@@ -945,15 +1076,63 @@ export default function OrcamentoPage() {
       return
     }
     setTxParaBaixarCelula(null)
+    const acaoLabel =
+      tx.kind === 'aporte_reserva'
+        ? 'efetivado na reserva'
+        : tx.kind === 'resgate_reserva'
+        ? 'resgatado para a conta'
+        : novoStatus === 'recebido'
+        ? 'marcado como Recebido'
+        : 'marcado como Pago'
     mostrarFeedback(
-      `"${tx.description}" marcado como ${
-        novoStatus === 'recebido' ? 'Recebido' : 'Pago'
-      } em ${formatarDataCurtaBR(dataEfetiva)} • saldo real atualizado!`
+      `"${tx.description}" ${acaoLabel} em ${formatarDataCurtaBR(dataEfetiva)} • saldos atualizados!`
     )
     await carregarDados()
   }
 
-  // Cria lançamento/recorrência REAL sincronizado com Movimentações, Planejamento e Contas!
+  // Exclui uma pendência (somente esta ou esta e as próximas se for recorrência) direto do modal da célula
+  const handleExcluirPendenteDaCelula = async (
+    tx: DbTransaction,
+    escopo: 'unico' | 'proximos'
+  ) => {
+    if (!supabase) return
+    setSalvando(true)
+    let errMsg: string | null = null
+
+    if (escopo === 'proximos' && tx.recurring_rule_id) {
+      const [resDel, resRule] = await Promise.all([
+        supabase
+          .from('transactions')
+          .delete()
+          .eq('recurring_rule_id', tx.recurring_rule_id)
+          .gte('date', tx.date),
+        supabase
+          .from('recurring_rules')
+          .update({ is_active: false, end_date: tx.date })
+          .eq('id', tx.recurring_rule_id),
+      ])
+      if (resDel.error) errMsg = resDel.error.message
+      else if (resRule.error) errMsg = resRule.error.message
+    } else {
+      const { error } = await supabase.from('transactions').delete().eq('id', tx.id)
+      if (error) errMsg = error.message
+    }
+
+    setSalvando(false)
+    if (errMsg) {
+      setErroGeral('Erro ao excluir pendência: ' + errMsg)
+      return
+    }
+    if (txParaBaixarCelula?.id === tx.id) setTxParaBaixarCelula(null)
+    mostrarFeedback(
+      escopo === 'proximos'
+        ? `Recorrência "${tx.description}" cancelada a partir de ${formatarDataCurtaBR(tx.date)}.`
+        : `"${tx.description}" removido do orçamento.`
+    )
+    await carregarDados()
+  }
+
+  // Cria lançamento/recorrência REAL sincronizado com Movimentações, Planejamento, Contas e Reservas!
   const handleLancarPrevisaoReal = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!supabase || !celulaSelecionada || !lancContaId) return
@@ -970,13 +1149,18 @@ export default function OrcamentoPage() {
     }
 
     const userId = session.user.id
-    const kindDb = celulaSelecionada.section === 'receita' ? 'receita' : 'despesa'
+    const kindDb = celulaSelecionada.section
+    const ehReserva = kindDb === 'aporte_reserva' || kindDb === 'resgate_reserva'
+    const ehEntradaConta = kindDb === 'receita' || kindDb === 'resgate_reserva'
     const [anoIni, mesIni, diaIni] = lancData.split('-').map(Number)
+    const qtdCustom = Math.min(60, Math.max(2, parseInt(lancQtdMeses, 10) || 2))
     const totalMeses =
       lancFrequencia === 'continuo'
         ? 24
         : lancFrequencia === 'ateDez'
         ? Math.max(1, 12 - celulaSelecionada.mesIdx)
+        : lancFrequencia === 'qtd'
+        ? qtdCustom
         : 1
 
     let recurringRuleId: string | null = null
@@ -986,10 +1170,10 @@ export default function OrcamentoPage() {
         .insert({
           user_id: userId,
           description: lancDescricao.trim() || celulaSelecionada.categoryName,
-          direction: kindDb,
+          direction: ehEntradaConta ? 'receita' : 'despesa',
           default_amount: valorNum,
           day_of_month: diaIni || 10,
-          category_id: celulaSelecionada.categoryId,
+          category_id: ehReserva ? null : celulaSelecionada.categoryId,
           account_id: lancContaId,
           is_fixed: true,
           total_occurrences: lancFrequencia === 'continuo' ? null : totalMeses,
@@ -1010,14 +1194,13 @@ export default function OrcamentoPage() {
     const registros = Array.from({ length: totalMeses }, (_, idx) => {
       const p = adicionarMeses(anoIni, mesIni, idx)
       const dataOc = idx === 0 ? lancData : montarDataDiaNoMes(p.year, p.month, diaIni || 10)
-      const statusDb: TransactionStatus =
-        kindDb === 'receita'
-          ? dataOc < hojeAtual
-            ? 'pendente'
-            : 'a_receber'
-          : dataOc < hojeAtual
-          ? 'atrasado'
-          : 'a_vencer'
+      const statusDb: TransactionStatus = ehEntradaConta
+        ? dataOc < hojeAtual
+          ? 'pendente'
+          : 'a_receber'
+        : dataOc < hojeAtual
+        ? 'atrasado'
+        : 'a_vencer'
 
       return {
         user_id: userId,
@@ -1029,7 +1212,8 @@ export default function OrcamentoPage() {
         status: statusDb,
         payment_method: 'transferencia',
         account_id: lancContaId,
-        category_id: celulaSelecionada.categoryId,
+        category_id: ehReserva ? null : celulaSelecionada.categoryId,
+        reserve_id: ehReserva ? celulaSelecionada.reserveId || null : null,
         recurring_rule_id: recurringRuleId,
         show_in_planning: true,
         notes: 'Criado via Orçamento Mensal',
@@ -1719,40 +1903,262 @@ export default function OrcamentoPage() {
             </div>
           </section>
 
-          {/* CARD 3: RESERVAS */}
+          {/* CARD 3: RESERVAS & INVESTIMENTOS (Aportes e Resgates expansíveis por reserva!) */}
           <section className="bg-[#111827] border border-gray-800/80 rounded-2xl overflow-hidden shrink-0">
-            <div className="px-4 py-1.5 bg-[#161f33] border-b border-gray-800/80 flex items-center justify-between">
+            <div className="px-4 py-1.5 bg-[#161f33] border-b border-gray-800/80 flex items-center justify-between gap-2">
               <span className="text-[10px] font-bold uppercase tracking-wider text-blue-400">
                 Reservas & Investimentos
               </span>
-              <span className="text-[10px] text-gray-500">
-                Resgates somam ao saldo do mês • aportes e investimentos abatem o saldo
+              <span className="text-[10px] text-gray-500 truncate">
+                Expanda Aportes ou Resgates para programar ou efetivar por reserva • Resgates somam e aportes abatem do saldo
               </span>
             </div>
 
-            <div className="divide-y divide-gray-800/40 text-[11px]">
-              {[
-                { label: 'Aportes em reservas', vals: matriz.reservas.aportes, cor: 'text-gray-300' },
-                { label: 'Resgates de reservas', vals: matriz.reservas.resgates, cor: 'text-emerald-400' },
-                { label: 'Investimentos', vals: matriz.reservas.investimentos, cor: 'text-gray-300' },
-              ].map((row) => (
+            <div className="overflow-x-auto max-h-[210px] overflow-y-auto [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar]:h-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full">
+              <div className="divide-y divide-gray-800/40 text-[11px] min-w-[990px]">
+                {/* Aportes em reservas (expansível) */}
+                <div>
+                  <div
+                    className={`${MATRIX_GRID} pl-4 pr-[22px] py-1.5 hover:bg-gray-800/30 transition-colors font-semibold`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleGrupo('system-reservas-aportes')}
+                      className="flex items-center gap-1.5 text-left text-gray-100 hover:text-white truncate pr-2 cursor-pointer"
+                    >
+                      {gruposExpandidos['system-reservas-aportes'] ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                      )}
+                      <span className="truncate">Aportes em reservas</span>
+                    </button>
+                    {matriz.reservas.aportes.map((val, idx) => {
+                      const mostrarPontoPai =
+                        !gruposExpandidos['system-reservas-aportes'] &&
+                        matriz.reservas.aportesPendenteMes[idx]
+                      return (
+                        <div
+                          key={idx}
+                          className={`text-right tabular-nums px-1 rounded flex items-center justify-end gap-1 ${
+                            Math.abs(val) < 0.005 ? 'text-gray-600' : 'text-gray-100'
+                          } ${idx === mesDestaqueIdx ? 'bg-blue-500/[0.07]' : ''}`}
+                        >
+                          {mostrarPontoPai && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                              title="Existem aportes previstos pendentes neste mês"
+                            />
+                          )}
+                          <span>{formatarNumeroCelula(val)}</span>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  {gruposExpandidos['system-reservas-aportes'] && (
+                    <div className="bg-[#0d1322]/60 divide-y divide-gray-800/30">
+                      {matriz.reservas.aportesSubitens.length === 0 ? (
+                        <div className="px-8 py-2 text-[11px] text-gray-500 flex items-center justify-between">
+                          <span>Nenhuma reserva criada ainda.</span>
+                          <button
+                            type="button"
+                            onClick={() => router.push('/reservas')}
+                            className="text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Criar em Reservas & Metas →
+                          </button>
+                        </div>
+                      ) : (
+                        matriz.reservas.aportesSubitens.map((sub) => (
+                          <div
+                            key={`ap-${sub.reserve.id}`}
+                            className={`${MATRIX_GRID} pl-4 pr-[22px] py-1 hover:bg-gray-800/25 transition-colors font-normal`}
+                          >
+                            <div
+                              className="pl-5 text-gray-300 truncate pr-2 flex items-center gap-1"
+                              title={`${sub.reserve.name} • Saldo atual: ${formatarMoedaBR(
+                                saldosReservas[sub.reserve.id] ?? 0
+                              )}`}
+                            >
+                              <span className="text-gray-600 shrink-0">↳</span>
+                              <span className="truncate">{sub.reserve.name}</span>
+                            </div>
+                            {sub.valores.map((val, idx) => {
+                              const temValor = Math.abs(val) >= 0.005
+                              const temPendencia = sub.pendenteMes[idx]
+                              const efetivado = temValor && !temPendencia
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() =>
+                                    abrirModalCelulaReserva(
+                                      sub.reserve,
+                                      'aporte_reserva',
+                                      idx,
+                                      val
+                                    )
+                                  }
+                                  title={
+                                    temPendencia
+                                      ? 'Aporte previsto pendente • clique para efetivar ou editar'
+                                      : 'Clique para programar aporte nesta reserva'
+                                  }
+                                  className={`text-right tabular-nums px-1 py-0.5 rounded flex items-center justify-end gap-1 hover:bg-blue-500/15 transition-colors cursor-pointer ${
+                                    !temValor
+                                      ? 'text-gray-600'
+                                      : temPendencia
+                                      ? 'text-amber-300'
+                                      : efetivado
+                                      ? 'text-emerald-400'
+                                      : 'text-gray-300'
+                                  } ${idx === mesDestaqueIdx ? 'bg-blue-500/[0.07]' : ''}`}
+                                >
+                                  {temPendencia && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                                  )}
+                                  <span>{formatarNumeroCelula(val)}</span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Resgates de reservas (expansível) */}
+                <div>
+                  <div
+                    className={`${MATRIX_GRID} pl-4 pr-[22px] py-1.5 hover:bg-gray-800/30 transition-colors font-semibold`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleGrupo('system-reservas-resgates')}
+                      className="flex items-center gap-1.5 text-left text-gray-100 hover:text-white truncate pr-2 cursor-pointer"
+                    >
+                      {gruposExpandidos['system-reservas-resgates'] ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+                      )}
+                      <span className="truncate">Resgates de reservas</span>
+                    </button>
+                    {matriz.reservas.resgates.map((val, idx) => {
+                      const mostrarPontoPai =
+                        !gruposExpandidos['system-reservas-resgates'] &&
+                        matriz.reservas.resgatesPendenteMes[idx]
+                      return (
+                        <div
+                          key={idx}
+                          className={`text-right tabular-nums px-1 rounded flex items-center justify-end gap-1 ${
+                            Math.abs(val) < 0.005 ? 'text-gray-600' : 'text-emerald-400'
+                          } ${idx === mesDestaqueIdx ? 'bg-blue-500/[0.07]' : ''}`}
+                        >
+                          {mostrarPontoPai && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                              title="Existem resgates previstos pendentes neste mês"
+                            />
+                          )}
+                          <span>{formatarNumeroCelula(val)}</span>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  {gruposExpandidos['system-reservas-resgates'] && (
+                    <div className="bg-[#0d1322]/60 divide-y divide-gray-800/30">
+                      {matriz.reservas.resgatesSubitens.length === 0 ? (
+                        <div className="px-8 py-2 text-[11px] text-gray-500 flex items-center justify-between">
+                          <span>Nenhuma reserva criada ainda.</span>
+                          <button
+                            type="button"
+                            onClick={() => router.push('/reservas')}
+                            className="text-blue-400 hover:underline cursor-pointer"
+                          >
+                            Criar em Reservas & Metas →
+                          </button>
+                        </div>
+                      ) : (
+                        matriz.reservas.resgatesSubitens.map((sub) => (
+                          <div
+                            key={`re-${sub.reserve.id}`}
+                            className={`${MATRIX_GRID} pl-4 pr-[22px] py-1 hover:bg-gray-800/25 transition-colors font-normal`}
+                          >
+                            <div
+                              className="pl-5 text-gray-300 truncate pr-2 flex items-center gap-1"
+                              title={`${sub.reserve.name} • Saldo atual: ${formatarMoedaBR(
+                                saldosReservas[sub.reserve.id] ?? 0
+                              )}`}
+                            >
+                              <span className="text-gray-600 shrink-0">↳</span>
+                              <span className="truncate">{sub.reserve.name}</span>
+                            </div>
+                            {sub.valores.map((val, idx) => {
+                              const temValor = Math.abs(val) >= 0.005
+                              const temPendencia = sub.pendenteMes[idx]
+                              const efetivado = temValor && !temPendencia
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() =>
+                                    abrirModalCelulaReserva(
+                                      sub.reserve,
+                                      'resgate_reserva',
+                                      idx,
+                                      val
+                                    )
+                                  }
+                                  title={
+                                    temPendencia
+                                      ? 'Resgate previsto pendente • clique para efetivar ou editar'
+                                      : 'Clique para programar resgate desta reserva'
+                                  }
+                                  className={`text-right tabular-nums px-1 py-0.5 rounded flex items-center justify-end gap-1 hover:bg-blue-500/15 transition-colors cursor-pointer ${
+                                    !temValor
+                                      ? 'text-gray-600'
+                                      : temPendencia
+                                      ? 'text-amber-300'
+                                      : efetivado
+                                      ? 'text-emerald-400'
+                                      : 'text-gray-300'
+                                  } ${idx === mesDestaqueIdx ? 'bg-blue-500/[0.07]' : ''}`}
+                                >
+                                  {temPendencia && (
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                                  )}
+                                  <span>{formatarNumeroCelula(val)}</span>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Investimentos (linha simples) */}
                 <div
-                  key={row.label}
-                  className={`${MATRIX_GRID} pl-4 pr-[22px] py-1.5 hover:bg-gray-800/30 transition-colors`}
+                  className={`${MATRIX_GRID} pl-4 pr-[22px] py-1.5 hover:bg-gray-800/30 transition-colors font-semibold`}
                 >
-                  <div className="text-gray-300 truncate pr-2">{row.label}</div>
-                  {row.vals.map((val, idx) => (
+                  <div className="text-gray-300 truncate pr-2">Investimentos</div>
+                  {matriz.reservas.investimentos.map((val, idx) => (
                     <div
                       key={idx}
                       className={`text-right tabular-nums px-1 rounded ${
-                        Math.abs(val) < 0.005 ? 'text-gray-600' : row.cor
+                        Math.abs(val) < 0.005 ? 'text-gray-600' : 'text-gray-300'
                       } ${idx === mesDestaqueIdx ? 'bg-blue-500/[0.07]' : ''}`}
                     >
                       {formatarNumeroCelula(val)}
                     </div>
                   ))}
                 </div>
-              ))}
+              </div>
             </div>
           </section>
 
@@ -2017,24 +2423,51 @@ export default function OrcamentoPage() {
 
                 {txParaBaixarCelula ? (() => {
                   const ehReceita = txParaBaixarCelula.kind === 'receita'
-                  const valorTx = Number(txParaBaixarCelula.amount) || 0
+                  const ehAporte = txParaBaixarCelula.kind === 'aporte_reserva'
+                  const ehResgate = txParaBaixarCelula.kind === 'resgate_reserva'
+                  const ehEntradaConta = ehReceita || ehResgate
+                  const valorDigitado = parseValorBR(baixaCelulaValor)
+                  const valorTx =
+                    valorDigitado > 0 ? valorDigitado : Number(txParaBaixarCelula.amount) || 0
                   const saldoContaBaixa = baixaCelulaContaId
                     ? saldosContas[baixaCelulaContaId] ?? 0
                     : 0
+                  const saldoReservaOrigem =
+                    ehResgate && txParaBaixarCelula.reserve_id
+                      ? saldosReservas[txParaBaixarCelula.reserve_id] ?? 0
+                      : 0
                   const ficaraNegativo =
-                    !ehReceita && Boolean(baixaCelulaContaId) && valorTx > saldoContaBaixa
+                    !ehEntradaConta && Boolean(baixaCelulaContaId) && valorTx > saldoContaBaixa
+                  const reservaInsuficiente =
+                    ehResgate && Boolean(txParaBaixarCelula.reserve_id) && valorTx > saldoReservaOrigem
 
                   return (
                     <div className="bg-[#111827] border border-gray-700 rounded-xl p-3 space-y-2.5 text-xs">
                       <div className="flex items-start justify-between">
                         <div>
                           <p className="font-semibold text-white">
-                            Confirmar {ehReceita ? 'recebimento' : 'pagamento'}:{' '}
-                            {txParaBaixarCelula.description}
+                            {ehAporte
+                              ? 'Efetivar aporte na reserva'
+                              : ehResgate
+                              ? 'Efetivar resgate da reserva'
+                              : ehReceita
+                              ? 'Confirmar recebimento'
+                              : 'Confirmar pagamento'}
+                            : {txParaBaixarCelula.description}
                           </p>
-                          <p className="text-[11px] text-gray-400">
-                            Valor: <strong className="text-white">{formatarMoedaBR(valorTx)}</strong>
-                          </p>
+                          {(ehAporte || ehResgate) && txParaBaixarCelula.reserve_id && (
+                            <p className="text-[11px] text-blue-300 mt-0.5">
+                              {ehAporte ? 'Destino' : 'Origem'}:{' '}
+                              <strong>
+                                {mapaReservas[txParaBaixarCelula.reserve_id]?.name || 'Reserva'}
+                              </strong>{' '}
+                              (Saldo atual:{' '}
+                              {formatarMoedaBR(
+                                saldosReservas[txParaBaixarCelula.reserve_id] ?? 0
+                              )}
+                              )
+                            </p>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -2047,7 +2480,13 @@ export default function OrcamentoPage() {
 
                       <div className="relative" ref={baixaCelulaContaRef}>
                         <label className="block text-[10px] font-medium text-gray-400 uppercase tracking-wider mb-1">
-                          {ehReceita ? 'Receber na conta' : 'Pagar usando a conta'}
+                          {ehResgate
+                            ? 'Conta de destino (onde o dinheiro entra)'
+                            : ehAporte
+                            ? 'Conta de origem (de onde o dinheiro sai)'
+                            : ehReceita
+                            ? 'Receber na conta'
+                            : 'Pagar usando a conta'}
                         </label>
                         <button
                           type="button"
@@ -2096,16 +2535,29 @@ export default function OrcamentoPage() {
                         )}
                       </div>
 
-                      <div>
-                        <label className="block text-[10px] font-medium text-gray-400 uppercase tracking-wider mb-1">
-                          Data do {ehReceita ? 'recebimento' : 'pagamento'}
-                        </label>
-                        <input
-                          type="date"
-                          value={baixaCelulaData}
-                          onChange={(e) => setBaixaCelulaData(e.target.value)}
-                          className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-blue-500 cursor-pointer"
-                        />
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[10px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                            Valor efetivo (R$)
+                          </label>
+                          <input
+                            type="text"
+                            value={baixaCelulaValor}
+                            onChange={(e) => setBaixaCelulaValor(e.target.value)}
+                            className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-medium text-gray-400 uppercase tracking-wider mb-1">
+                            Data efetiva
+                          </label>
+                          <input
+                            type="date"
+                            value={baixaCelulaData}
+                            onChange={(e) => setBaixaCelulaData(e.target.value)}
+                            className="w-full bg-[#1f2937] border border-gray-700/80 rounded-xl px-3 py-1.5 text-white text-xs focus:outline-none focus:border-blue-500 cursor-pointer"
+                          />
+                        </div>
                       </div>
 
                       {ficaraNegativo && (
@@ -2115,6 +2567,17 @@ export default function OrcamentoPage() {
                             Atenção: a conta <strong>{mapaContas[baixaCelulaContaId]}</strong> tem{' '}
                             <strong>{formatarMoedaBR(saldoContaBaixa)}</strong> e ficará negativa em{' '}
                             <strong>{formatarMoedaBR(saldoContaBaixa - valorTx)}</strong>. Você pode trocar a conta acima ou confirmar mesmo assim.
+                          </span>
+                        </div>
+                      )}
+
+                      {reservaInsuficiente && (
+                        <div className="bg-amber-500/15 border border-amber-500/35 rounded-xl px-3 py-2 text-[11px] text-amber-200 flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          <span>
+                            Atenção: o saldo atual desta reserva é{' '}
+                            <strong>{formatarMoedaBR(saldoReservaOrigem)}</strong>, menor que o resgate de{' '}
+                            <strong>{formatarMoedaBR(valorTx)}</strong>.
                           </span>
                         </div>
                       )}
@@ -2132,15 +2595,19 @@ export default function OrcamentoPage() {
                           disabled={salvando}
                           onClick={handleConfirmarBaixaCelula}
                           className={`flex-1 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-60 ${
-                            ficaraNegativo
+                            ficaraNegativo || reservaInsuficiente
                               ? 'bg-amber-500 hover:bg-amber-400 text-gray-950'
                               : 'bg-emerald-600 hover:bg-emerald-500 text-white'
                           }`}
                         >
                           {salvando
                             ? 'Confirmando...'
-                            : ficaraNegativo
+                            : ficaraNegativo || reservaInsuficiente
                             ? 'Confirmar mesmo assim'
+                            : ehAporte
+                            ? 'Efetivar aporte'
+                            : ehResgate
+                            ? 'Efetivar resgate'
                             : ehReceita
                             ? 'Confirmar recebimento'
                             : 'Confirmar pagamento'}
@@ -2158,18 +2625,46 @@ export default function OrcamentoPage() {
                         <div className="min-w-0">
                           <p className="text-white font-medium truncate">{tx.description}</p>
                           <p className="text-[10px] text-gray-400">
-                            Vence {formatarDataCurtaBR(tx.date)} • {formatarMoedaBR(Number(tx.amount))}
+                            Previsto {formatarDataCurtaBR(tx.date)} • {formatarMoedaBR(Number(tx.amount))}
                             {tx.account_id ? ` • ${mapaContas[tx.account_id] || ''}` : ''}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          disabled={salvando}
-                          onClick={() => iniciarBaixaPendenteDaCelula(tx)}
-                          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 cursor-pointer"
-                        >
-                          {tx.kind === 'receita' ? 'Receber' : 'Pagar'}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={salvando}
+                            onClick={() => iniciarBaixaPendenteDaCelula(tx)}
+                            className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                          >
+                            {tx.kind === 'aporte_reserva'
+                              ? 'Efetivar'
+                              : tx.kind === 'resgate_reserva'
+                              ? 'Resgatar'
+                              : tx.kind === 'receita'
+                              ? 'Receber'
+                              : 'Pagar'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={salvando}
+                            title="Excluir somente este mês"
+                            onClick={() => handleExcluirPendenteDaCelula(tx, 'unico')}
+                            className="p-1.5 rounded-lg text-gray-400 hover:text-red-400 hover:bg-red-500/10 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                          {tx.recurring_rule_id && (
+                            <button
+                              type="button"
+                              disabled={salvando}
+                              title="Cancelar este e os próximos meses"
+                              onClick={() => handleExcluirPendenteDaCelula(tx, 'proximos')}
+                              className="px-2 py-1 rounded-lg text-[10px] text-red-300 hover:bg-red-500/15 border border-red-500/25 cursor-pointer"
+                            >
+                              Cancelar série
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -2177,31 +2672,49 @@ export default function OrcamentoPage() {
               </div>
             )}
 
-            {/* Abas: Lançar previsão/recorrência real VS Apenas teto/meta */}
-            <div className="flex bg-[#1f2937] p-1 rounded-xl mb-4 text-xs">
-              <button
-                type="button"
-                onClick={() => setAbaModalCelula('lancar')}
-                className={`flex-1 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
-                  abaModalCelula === 'lancar'
-                    ? 'bg-[#111827] text-white shadow'
-                    : 'text-gray-400 hover:text-white'
-                }`}
-              >
-                Lançar previsão / recorrência
-              </button>
-              <button
-                type="button"
-                onClick={() => setAbaModalCelula('teto')}
-                className={`flex-1 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
-                  abaModalCelula === 'teto'
-                    ? 'bg-[#111827] text-white shadow'
-                    : 'text-gray-400 hover:text-white'
-                }`}
-              >
-                Apenas teto / meta
-              </button>
-            </div>
+            {/* Abas: Lançar previsão/recorrência real VS Apenas teto/meta (teto só para categorias) */}
+            {celulaSelecionada.section === 'receita' || celulaSelecionada.section === 'despesa' ? (
+              <div className="flex bg-[#1f2937] p-1 rounded-xl mb-4 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setAbaModalCelula('lancar')}
+                  className={`flex-1 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
+                    abaModalCelula === 'lancar'
+                      ? 'bg-[#111827] text-white shadow'
+                      : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Lançar previsão / recorrência
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAbaModalCelula('teto')}
+                  className={`flex-1 py-1.5 rounded-lg font-medium transition-all cursor-pointer ${
+                    abaModalCelula === 'teto'
+                      ? 'bg-[#111827] text-white shadow'
+                      : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Apenas teto / meta
+                </button>
+              </div>
+            ) : (
+              <div className="mb-3 bg-blue-500/10 border border-blue-500/25 rounded-xl px-3 py-2 text-[11px] text-blue-200">
+                {celulaSelecionada.section === 'aporte_reserva' ? (
+                  <>
+                    <strong>Aporte previsto</strong> para a reserva{' '}
+                    <strong>{celulaSelecionada.categoryName}</strong> (Saldo atual:{' '}
+                    {formatarMoedaBR(saldosReservas[celulaSelecionada.reserveId || ''] ?? 0)}).
+                  </>
+                ) : (
+                  <>
+                    <strong>Resgate previsto</strong> saindo da reserva{' '}
+                    <strong>{celulaSelecionada.categoryName}</strong> (Saldo atual:{' '}
+                    {formatarMoedaBR(saldosReservas[celulaSelecionada.reserveId || ''] ?? 0)}).
+                  </>
+                )}
+              </div>
+            )}
 
             {abaModalCelula === 'lancar' ? (
               <form onSubmit={handleLancarPrevisaoReal} className="space-y-3">
@@ -2256,7 +2769,10 @@ export default function OrcamentoPage() {
                 {/* Conta vinculada com saldo real */}
                 <div className="relative" ref={lancContaRef}>
                   <label className="block text-[10px] font-medium text-gray-400 uppercase tracking-wider mb-1">
-                    {celulaSelecionada.section === 'receita' ? 'Conta de destino' : 'Conta de origem'}
+                    {celulaSelecionada.section === 'receita' ||
+                    celulaSelecionada.section === 'resgate_reserva'
+                      ? 'Conta de destino'
+                      : 'Conta de origem'}
                   </label>
                   <button
                     type="button"
@@ -2321,6 +2837,27 @@ export default function OrcamentoPage() {
                       <span>
                         Repetir de {MESES_SIGLA[celulaSelecionada.mesIdx]} até DEZ/{anoSelecionado}
                       </span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer text-gray-200">
+                      <input
+                        type="radio"
+                        checked={lancFrequencia === 'qtd'}
+                        onChange={() => setLancFrequencia('qtd')}
+                      />
+                      <span>Definir quantidade:</span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={60}
+                        value={lancQtdMeses}
+                        onFocus={() => setLancFrequencia('qtd')}
+                        onChange={(e) => {
+                          setLancFrequencia('qtd')
+                          setLancQtdMeses(e.target.value)
+                        }}
+                        className="w-14 bg-[#111827] border border-gray-700 rounded-lg px-2 py-0.5 text-xs text-white text-center focus:outline-none focus:border-blue-500"
+                      />
+                      <span className="text-gray-400">meses</span>
                     </label>
                     <label className="flex items-center gap-2 cursor-pointer text-gray-200">
                       <input

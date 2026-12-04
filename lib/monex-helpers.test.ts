@@ -388,6 +388,58 @@ describe('Monex — Reservas & Fórmula do Orçamento Mensal', () => {
     expect(saldo).toBe(1000)
   })
 
+  it('aporte previsto (a_vencer) não altera saldo real da conta nem da reserva até ser efetivado', () => {
+    const conta = criarConta({ id: 'acc-picpay', initial_balance: 1000 })
+    const aportePrevisto = criarTx({
+      id: 'ap-prev',
+      kind: 'aporte_reserva',
+      amount: 300,
+      status: 'a_vencer',
+      account_id: 'acc-picpay',
+      reserve_id: 'res-carro',
+    })
+
+    // Antes de efetivar: saldo real intacto, projetado já desconta, reserva ainda zerada
+    expect(calcularSaldoRealConta(conta, [aportePrevisto])).toBe(1000)
+    expect(calcularSaldoProjetadoConta(conta, [aportePrevisto])).toBe(700)
+    expect(calcularSaldoReserva('res-carro', [aportePrevisto])).toBe(0)
+
+    // Após efetivar (status = concluida): debita conta real e soma na reserva
+    const aporteEfetivado = { ...aportePrevisto, status: 'concluida' as const }
+    expect(calcularSaldoRealConta(conta, [aporteEfetivado])).toBe(700)
+    expect(calcularSaldoReserva('res-carro', [aporteEfetivado])).toBe(300)
+  })
+
+  it('resgate previsto (a_receber) não altera saldo real até ser efetivado, mas já soma no projetado', () => {
+    const conta = criarConta({ id: 'acc-picpay', initial_balance: 500 })
+    const saldoInicialReserva = criarTx({
+      id: 'ap-base',
+      kind: 'aporte_reserva',
+      amount: 2000,
+      status: 'concluida',
+      account_id: null,
+      reserve_id: 'res-mudanca',
+    })
+    const resgatePrevisto = criarTx({
+      id: 're-prev',
+      kind: 'resgate_reserva',
+      amount: 600,
+      status: 'a_receber',
+      account_id: 'acc-picpay',
+      reserve_id: 'res-mudanca',
+    })
+
+    // Antes de efetivar
+    expect(calcularSaldoRealConta(conta, [saldoInicialReserva, resgatePrevisto])).toBe(500)
+    expect(calcularSaldoProjetadoConta(conta, [saldoInicialReserva, resgatePrevisto])).toBe(1100)
+    expect(calcularSaldoReserva('res-mudanca', [saldoInicialReserva, resgatePrevisto])).toBe(2000)
+
+    // Após efetivar
+    const resgateEfetivado = { ...resgatePrevisto, status: 'concluida' as const }
+    expect(calcularSaldoRealConta(conta, [saldoInicialReserva, resgateEfetivado])).toBe(1100)
+    expect(calcularSaldoReserva('res-mudanca', [saldoInicialReserva, resgateEfetivado])).toBe(1400)
+  })
+
   it('converte valores monetários BR e formata datas curtas corretamente', () => {
     expect(parseValorBR('R$ 1.234,56')).toBe(1234.56)
     expect(parseValorBR('4,90')).toBe(4.9)

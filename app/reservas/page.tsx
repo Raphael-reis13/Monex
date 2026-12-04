@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Sidebar from '@/app/components/Sidebar'
+import SeletorMesAno from '@/app/components/SeletorMesAno'
 import { supabase } from '@/lib/supabase'
 import {
   DbAccount,
@@ -95,15 +96,31 @@ interface ItemHistoricoReserva {
   createdAt: string
   movimento: string
   origemDestino: string
-  tipo: 'Transferência' | 'Rendimento' | 'Saldo inicial'
+  tipo: 'Aporte' | 'Resgate' | 'Transferência' | 'Rendimento' | 'Saldo inicial'
   valor: number
-  saldoApos: number
+  saldoApos: number | null
+  efetivado: boolean
+}
+
+type FiltroPeriodoReserva = '30d' | '60d' | '90d' | 'mes' | 'todos'
+
+function subtrairDiasIso(hojeIso: string, dias: number): string {
+  if (!hojeIso) return ''
+  const [y, m, d] = hojeIso.split('-').map(Number)
+  const dt = new Date(y, m - 1, d - dias)
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`
 }
 
 export default function ReservasPage() {
   // Inicialização estática segura para cacheComponents do Next.js 16; ajustada no useEffect
   const [hojeIso, setHojeIso] = useState('')
-  const [anoMesAtual, setAnoMesAtual] = useState('')
+  const [mesSelecionado, setMesSelecionado] = useState(0) // 0..11
+  const [anoSelecionado, setAnoSelecionado] = useState(2026)
+  const [periodoInicializado, setPeriodoInicializado] = useState(false)
+  const [filtroPeriodo, setFiltroPeriodo] = useState<FiltroPeriodoReserva>('30d')
+  const [incluirPrevistosHist, setIncluirPrevistosHist] = useState(false)
 
   const [loading, setLoading] = useState(true)
   const [salvando, setSalvando] = useState(false)
@@ -176,8 +193,11 @@ export default function ReservasPage() {
 
   useEffect(() => {
     const iso = getHojeISO()
+    const [y, m] = iso.split('-').map(Number)
     setHojeIso(iso)
-    setAnoMesAtual(iso.slice(0, 7))
+    setAnoSelecionado(y)
+    setMesSelecionado(m - 1)
+    setPeriodoInicializado(true)
     setAporteData(iso)
     setRetirarData(iso)
   }, [])
@@ -312,7 +332,12 @@ export default function ReservasPage() {
     [reservasComSaldo, reservaSelecionadaId]
   )
 
-  // KPIs dinâmicos do mês atual
+  const anoMesSelecionado = useMemo(() => {
+    if (!periodoInicializado) return ''
+    return `${anoSelecionado}-${String(mesSelecionado + 1).padStart(2, '0')}`
+  }, [periodoInicializado, anoSelecionado, mesSelecionado])
+
+  // KPIs dinâmicos do mês selecionado (somente transações efetivadas!)
   const kpis = useMemo(() => {
     const totalReservado = reservasComSaldo.reduce((acc, r) => acc + r.saldo, 0)
     const metasAtivas = reservasComSaldo.filter(
@@ -322,10 +347,10 @@ export default function ReservasPage() {
     let aportesMes = 0
     let rendimentoMes = 0
 
-    if (anoMesAtual) {
+    if (anoMesSelecionado) {
       transacoes.forEach((tx) => {
         if (!isStatusEfetivado(tx.status)) return
-        if (!tx.date.startsWith(anoMesAtual)) return
+        if (!tx.date.startsWith(anoMesSelecionado)) return
         const val = Number(tx.amount) || 0
         if (tx.kind === 'aporte_reserva') {
           aportesMes += val
@@ -336,7 +361,7 @@ export default function ReservasPage() {
     }
 
     return { totalReservado, aportesMes, metasAtivas, rendimentoMes }
-  }, [reservasComSaldo, transacoes, anoMesAtual])
+  }, [reservasComSaldo, transacoes, anoMesSelecionado])
 
   // Histórico cronológico com saldo acumulado por reserva (Fonte Única de Verdade)
   const historicoCompleto = useMemo<ItemHistoricoReserva[]>(() => {
@@ -345,17 +370,18 @@ export default function ReservasPage() {
 
     const txsReserva = transacoes.filter(
       (tx) =>
-        isStatusEfetivado(tx.status) &&
-        (tx.kind === 'aporte_reserva' ||
-          tx.kind === 'resgate_reserva' ||
-          tx.kind === 'rendimento_reserva' ||
-          tx.kind === 'transferencia_reserva')
+        tx.kind === 'aporte_reserva' ||
+        tx.kind === 'resgate_reserva' ||
+        tx.kind === 'rendimento_reserva' ||
+        tx.kind === 'transferencia_reserva'
     )
 
     txsReserva.forEach((tx) => {
       const valor = Number(tx.amount) || 0
+      const efetivado = isStatusEfetivado(tx.status)
 
       if (tx.kind === 'transferencia_reserva') {
+        if (!efetivado) return
         if (tx.reserve_id) {
           const novoSaldoOrig = (saldoPorReserva[tx.reserve_id] ?? 0) - valor
           saldoPorReserva[tx.reserve_id] = novoSaldoOrig
@@ -374,6 +400,7 @@ export default function ReservasPage() {
             tipo: 'Transferência',
             valor: -valor,
             saldoApos: Math.max(0, novoSaldoOrig),
+            efetivado: true,
           })
         }
         if (tx.destination_reserve_id) {
@@ -393,6 +420,7 @@ export default function ReservasPage() {
             tipo: 'Transferência',
             valor: valor,
             saldoApos: Math.max(0, novoSaldoDest),
+            efetivado: true,
           })
         }
         return
@@ -400,8 +428,12 @@ export default function ReservasPage() {
 
       if (!tx.reserve_id) return
       const delta = getImpactoTransacaoNaReserva(tx, tx.reserve_id)
-      const novoSaldo = (saldoPorReserva[tx.reserve_id] ?? 0) + delta
-      saldoPorReserva[tx.reserve_id] = novoSaldo
+      let saldoApos: number | null = null
+      if (efetivado) {
+        const novoSaldo = (saldoPorReserva[tx.reserve_id] ?? 0) + delta
+        saldoPorReserva[tx.reserve_id] = novoSaldo
+        saldoApos = Math.max(0, novoSaldo)
+      }
 
       const nomeRes = mapaReservas[tx.reserve_id] || 'Reserva'
       const nomeConta = tx.account_id ? mapaContas[tx.account_id] || 'Conta' : 'Conta'
@@ -409,8 +441,10 @@ export default function ReservasPage() {
       let origemDestino = nomeRes
       let tipo: ItemHistoricoReserva['tipo'] = 'Transferência'
       if (tx.kind === 'aporte_reserva') {
+        tipo = 'Aporte'
         origemDestino = `${nomeConta} → ${nomeRes}`
       } else if (tx.kind === 'resgate_reserva') {
+        tipo = 'Resgate'
         origemDestino = `${nomeRes} → ${nomeConta}`
       } else if (tx.kind === 'rendimento_reserva') {
         tipo = tx.notes === 'saldo_inicial' ? 'Saldo inicial' : 'Rendimento'
@@ -428,7 +462,8 @@ export default function ReservasPage() {
         origemDestino,
         tipo,
         valor: delta,
-        saldoApos: Math.max(0, novoSaldo),
+        saldoApos,
+        efetivado,
       })
     })
 
@@ -436,9 +471,36 @@ export default function ReservasPage() {
   }, [transacoes, mapaReservas, mapaContas])
 
   const historicoFiltrado = useMemo(() => {
-    if (!reservaSelecionada) return historicoCompleto
-    return historicoCompleto.filter((h) => h.reservaId === reservaSelecionada.id)
-  }, [historicoCompleto, reservaSelecionada])
+    const limite30 = subtrairDiasIso(hojeIso, 30)
+    const limite60 = subtrairDiasIso(hojeIso, 60)
+    const limite90 = subtrairDiasIso(hojeIso, 90)
+
+    return historicoCompleto.filter((h) => {
+      if (reservaSelecionada && h.reservaId !== reservaSelecionada.id) return false
+      if (!incluirPrevistosHist && !h.efetivado) return false
+
+      if (filtroPeriodo === 'mes' && anoMesSelecionado) {
+        return h.dataIso.startsWith(anoMesSelecionado)
+      }
+      if (filtroPeriodo === '30d' && limite30) {
+        return h.dataIso >= limite30 && (incluirPrevistosHist || h.dataIso <= hojeIso)
+      }
+      if (filtroPeriodo === '60d' && limite60) {
+        return h.dataIso >= limite60 && (incluirPrevistosHist || h.dataIso <= hojeIso)
+      }
+      if (filtroPeriodo === '90d' && limite90) {
+        return h.dataIso >= limite90 && (incluirPrevistosHist || h.dataIso <= hojeIso)
+      }
+      return true
+    })
+  }, [
+    historicoCompleto,
+    reservaSelecionada,
+    incluirPrevistosHist,
+    filtroPeriodo,
+    anoMesSelecionado,
+    hojeIso,
+  ])
 
   const metricasSelecionada = useMemo(() => {
     if (!reservaSelecionada) return null
@@ -798,16 +860,30 @@ export default function ReservasPage() {
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation()
-                abrirModalNovaReserva()
-              }}
-              className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-xl font-medium text-xs transition-colors shadow-lg shadow-blue-600/20 flex items-center gap-1.5 cursor-pointer"
+            <div
+              className="flex flex-wrap items-center gap-2.5"
+              onClick={(e) => e.stopPropagation()}
             >
-              <Plus className="w-4 h-4" /> Nova reserva
-            </button>
+              <SeletorMesAno
+                mes={mesSelecionado}
+                ano={anoSelecionado}
+                onChange={(m, a) => {
+                  setMesSelecionado(m)
+                  setAnoSelecionado(a)
+                }}
+              />
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  abrirModalNovaReserva()
+                }}
+                className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-xl font-medium text-xs transition-colors shadow-lg shadow-blue-600/20 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" /> Nova reserva
+              </button>
+            </div>
           </header>
 
           {erroGeral && (
@@ -1200,8 +1276,48 @@ export default function ReservasPage() {
 
             {/* Tabela Histórico */}
             <div className="mt-3 pt-2.5 border-t border-gray-800/70 flex-1 min-h-0 flex flex-col">
-              <div className="flex items-center justify-between mb-1.5 shrink-0">
-                <h3 className="text-xs font-semibold text-white">Histórico</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold text-white">Histórico</h3>
+
+                  <div className="flex flex-wrap items-center gap-1 bg-[#0b0f19] border border-gray-800 rounded-xl p-0.5 text-[10px]">
+                    {(
+                      [
+                        { id: '30d', label: '30 dias' },
+                        { id: '60d', label: '60 dias' },
+                        { id: '90d', label: '90 dias' },
+                        { id: 'mes', label: 'Mês' },
+                        { id: 'todos', label: 'Tudo' },
+                      ] as { id: FiltroPeriodoReserva; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setFiltroPeriodo(opt.id)}
+                        className={`px-2 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
+                          filtroPeriodo === opt.id
+                            ? 'bg-blue-600/25 text-blue-300'
+                            : 'text-gray-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIncluirPrevistosHist((v) => !v)}
+                    className={`px-2.5 py-1 rounded-xl border text-[10px] font-medium transition-colors cursor-pointer ${
+                      incluirPrevistosHist
+                        ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                        : 'bg-[#0b0f19] border-gray-800 text-gray-400 hover:text-white'
+                    }`}
+                  >
+                    {incluirPrevistosHist ? 'Exibindo efetivados + previstos' : 'Somente efetivados'}
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => abrirModalAporte('rendimento')}
@@ -1242,7 +1358,14 @@ export default function ReservasPage() {
                               {mov.data}
                             </td>
                             <td className="py-2 px-3 font-medium text-white">
-                              {mov.movimento}
+                              <span className="inline-flex items-center gap-1.5">
+                                <span>{mov.movimento}</span>
+                                {!mov.efetivado && (
+                                  <span className="px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-medium">
+                                    Previsto
+                                  </span>
+                                )}
+                              </span>
                             </td>
                             <td className="py-2 px-3 text-gray-400">
                               {mov.origemDestino}
@@ -1250,14 +1373,18 @@ export default function ReservasPage() {
                             <td className="py-2 px-3 text-gray-400">{mov.tipo}</td>
                             <td
                               className={`py-2 px-3 text-right font-semibold tabular-nums ${
-                                isPositivo ? 'text-emerald-400' : 'text-red-400'
+                                !mov.efetivado
+                                  ? 'text-amber-300'
+                                  : isPositivo
+                                  ? 'text-emerald-400'
+                                  : 'text-red-400'
                               }`}
                             >
                               {isPositivo ? '+ ' : '- '}
                               {formatarMoedaCompacta(Math.abs(mov.valor))}
                             </td>
                             <td className="py-2 pl-3 text-right text-gray-200 font-medium tabular-nums">
-                              {formatarMoedaCompacta(mov.saldoApos)}
+                              {mov.saldoApos !== null ? formatarMoedaCompacta(mov.saldoApos) : '—'}
                             </td>
                           </tr>
                         )
