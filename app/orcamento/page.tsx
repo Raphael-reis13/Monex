@@ -20,6 +20,7 @@ import {
   formatarMoedaBR,
   getDatasFatura,
   getHojeISO,
+  isResgateCoberturaFatura,
   isStatusEfetivado,
   montarDataDiaNoMes,
   parseValorBR,
@@ -471,7 +472,8 @@ export default function OrcamentoPage() {
 
             if (tx.kind === 'despesa') {
               compras += Number(tx.amount) || 0
-              terceiros += Number(tx.third_party_amount) || 0
+              terceiros +=
+                (Number(tx.third_party_amount) || 0) + (Number(tx.provision_amount) || 0)
             } else {
               estornos += Number(tx.amount) || 0
             }
@@ -768,6 +770,8 @@ export default function OrcamentoPage() {
           if (ehPend) aportesPorReserva[tx.reserve_id].pendenteMes[mIdx] = true
         }
       } else if (tx.kind === 'resgate_reserva') {
+        // Resgates de cobertura de fatura já foram abatidos em Cartões — não duplicam no Orçamento!
+        if (isResgateCoberturaFatura(tx)) return
         resgates[mIdx] += val
         if (ehPend) resgatesPendenteMes[mIdx] = true
         if (tx.reserve_id && resgatesPorReserva[tx.reserve_id]) {

@@ -197,6 +197,10 @@ create table if not exists public.transactions (
   -- Compras compartilhadas / de terceiros no cartão
   third_party_amount numeric(12,2) not null default 0 check (third_party_amount >= 0),
   third_party_name text,
+  -- Compras no cartão cobertas por provisão / reserva ou outra conta
+  provision_amount numeric(12,2) not null default 0 check (provision_amount >= 0),
+  provision_source_type text check (provision_source_type in ('reserva', 'conta')),
+  provision_source_name text,
   related_transaction_id uuid references public.transactions(id) on delete set null,
   -- Controle de exibição em Planejamento
   show_in_planning boolean not null default false,

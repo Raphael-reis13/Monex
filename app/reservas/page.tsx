@@ -13,6 +13,7 @@ import {
   formatarDataCurtaBR,
   getHojeISO,
   getImpactoTransacaoNaReserva,
+  isResgateCoberturaFatura,
   isStatusEfetivado,
   parseValorBR,
 } from '@/lib/monex-helpers'
@@ -100,6 +101,7 @@ interface ItemHistoricoReserva {
   valor: number
   saldoApos: number | null
   efetivado: boolean
+  ehCoberturaFatura?: boolean
 }
 
 type FiltroPeriodoReserva = '30d' | '60d' | '90d' | 'mes' | 'todos'
@@ -464,6 +466,7 @@ export default function ReservasPage() {
         valor: delta,
         saldoApos,
         efetivado,
+        ehCoberturaFatura: isResgateCoberturaFatura(tx),
       })
     })
 
@@ -1358,8 +1361,13 @@ export default function ReservasPage() {
                               {mov.data}
                             </td>
                             <td className="py-2 px-3 font-medium text-white">
-                              <span className="inline-flex items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1.5 flex-wrap">
                                 <span>{mov.movimento}</span>
+                                {mov.ehCoberturaFatura && (
+                                  <span className="px-1.5 py-0.5 rounded-md bg-violet-500/15 border border-violet-500/30 text-violet-300 text-[10px] font-medium">
+                                    Cobertura fatura
+                                  </span>
+                                )}
                                 {!mov.efetivado && (
                                   <span className="px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-medium">
                                     Previsto

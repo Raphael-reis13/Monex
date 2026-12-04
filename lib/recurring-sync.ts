@@ -174,6 +174,9 @@ export async function sincronizarRecorrenciasContinuas(userId: string): Promise<
                 recurring_rule_id: rule.id,
                 third_party_amount: Number(primaria.third_party_amount || 0),
                 third_party_name: primaria.third_party_name,
+                provision_amount: Number(primaria.provision_amount || 0),
+                provision_source_type: primaria.provision_source_type ?? null,
+                provision_source_name: primaria.provision_source_name ?? null,
                 show_in_planning: false,
                 notes: primaria.notes,
               })

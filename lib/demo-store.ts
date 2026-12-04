@@ -168,6 +168,9 @@ function applyRowDefaults(table: TableName, raw: RowRecord): RowRecord {
     row.installment_total = row.installment_total ?? null
     row.third_party_amount = Number(row.third_party_amount ?? 0)
     row.third_party_name = row.third_party_name ?? null
+    row.provision_amount = Number(row.provision_amount ?? 0)
+    row.provision_source_type = row.provision_source_type ?? null
+    row.provision_source_name = row.provision_source_name ?? null
     row.related_transaction_id = row.related_transaction_id ?? null
     row.show_in_planning = row.show_in_planning ?? false
     row.notes = row.notes ?? null

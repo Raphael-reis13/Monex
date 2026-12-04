@@ -6,11 +6,13 @@ import {
   DbAccount,
   DbBudgetCategory,
   DbCreditCard,
+  DbReserve,
   DbTransaction,
   adicionarMeses,
   calcularLimiteDisponivelCartao,
   calcularPeriodoFatura,
   calcularSaldoRealConta,
+  calcularSaldoReserva,
   formatarMoedaBR,
   getDatasFatura,
   getHojeISO,
@@ -18,7 +20,7 @@ import {
   parseValorBR,
 } from '@/lib/monex-helpers'
 import { MESES_PT } from '@/app/components/SeletorMesAno'
-import { AlertCircle, AlertTriangle, ChevronDown, Plus, Users, X } from 'lucide-react'
+import { AlertCircle, AlertTriangle, ChevronDown, PiggyBank, Plus, Users, X } from 'lucide-react'
 
 interface ModalProps {
   isOpen: boolean
@@ -55,6 +57,7 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
   const [contas, setContas] = useState<DbAccount[]>([])
   const [cartoes, setCartoes] = useState<DbCreditCard[]>([])
   const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
+  const [reservas, setReservas] = useState<DbReserve[]>([])
   const [transacoesSaldo, setTransacoesSaldo] = useState<DbTransaction[]>([])
   const [hojeRefIso, setHojeRefIso] = useState('')
   const [confirmandoSaldoNegativo, setConfirmandoSaldoNegativo] = useState(false)
@@ -85,6 +88,14 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
   const [valorTerceiro, setValorTerceiro] = useState('')
   const [nomeTerceiro, setNomeTerceiro] = useState('')
   const [gerarAReceberPlanejamento, setGerarAReceberPlanejamento] = useState(true)
+
+  // Abater com provisão / reserva (ou outra conta) no cartão
+  const [temProvisao, setTemProvisao] = useState(false)
+  const [provisaoTotal, setProvisaoTotal] = useState(true)
+  const [valorProvisao, setValorProvisao] = useState('')
+  const [provisaoOrigemTipo, setProvisaoOrigemTipo] = useState<'reserva' | 'conta'>('reserva')
+  const [provisaoOrigemId, setProvisaoOrigemId] = useState('')
+  const [gerarCoberturaPlanejamento, setGerarCoberturaPlanejamento] = useState(true)
 
   // Status Pago / Recebido / Efetivado — começa SEMPRE desmarcado por padrão!
   const [statusEfetivado, setStatusEfetivado] = useState(false)
@@ -120,7 +131,7 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
   const carregarOpcoes = useCallback(async () => {
     if (!supabase) return
     setCarregandoDados(true)
-    const [resContas, resCartoes, resCats, resTx] = await Promise.all([
+    const [resContas, resCartoes, resCats, resRes, resTx] = await Promise.all([
       supabase
         .from('accounts')
         .select('*')
@@ -137,20 +148,27 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
         .eq('is_archived', false)
         .order('sort_order', { ascending: true }),
       supabase
+        .from('reserves')
+        .select('*')
+        .eq('is_archived', false)
+        .order('created_at', { ascending: true }),
+      supabase
         .from('transactions')
         .select(
-          'id, kind, amount, date, status, payment_method, account_id, destination_account_id, card_id, recurring_rule_id, notes'
+          'id, kind, amount, date, status, payment_method, account_id, destination_account_id, card_id, reserve_id, destination_reserve_id, recurring_rule_id, notes'
         ),
     ])
 
     const listaContas = (resContas.data as DbAccount[]) ?? []
     const listaCartoes = (resCartoes.data as DbCreditCard[]) ?? []
     const listaCats = (resCats.data as DbBudgetCategory[]) ?? []
+    const listaRes = (resRes.data as DbReserve[]) ?? []
     const listaTx = (resTx.data as DbTransaction[]) ?? []
 
     setContas(listaContas)
     setCartoes(listaCartoes)
     setCategorias(listaCats)
+    setReservas(listaRes)
     setTransacoesSaldo(listaTx)
 
     const primeiraContaBancaria =
@@ -254,6 +272,14 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
     return mapa
   }, [contas, transacoesSaldo])
 
+  const saldosReservas = useMemo(() => {
+    const mapa: Record<string, number> = {}
+    reservas.forEach((r) => {
+      mapa[r.id] = calcularSaldoReserva(r.id, transacoesSaldo)
+    })
+    return mapa
+  }, [reservas, transacoesSaldo])
+
   const limitesCartoes = useMemo(() => {
     const mapa: Record<string, number> = {}
     cartoes.forEach((card) => {
@@ -294,6 +320,30 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
       ? valorNumerico
       : Math.min(valorNumerico, parseValorBR(valorTerceiro))
     : 0
+
+  const restanteAposTerceiro = Math.max(0, Number((valorNumerico - valorTerceiroNumerico).toFixed(2)))
+  const valorProvisaoNumerico = temProvisao
+    ? provisaoTotal
+      ? restanteAposTerceiro
+      : Math.min(restanteAposTerceiro, parseValorBR(valorProvisao))
+    : 0
+  const provisaoReservaObj =
+    provisaoOrigemTipo === 'reserva'
+      ? reservas.find((r) => r.id === provisaoOrigemId) ?? null
+      : null
+  const provisaoContaObj =
+    provisaoOrigemTipo === 'conta'
+      ? contas.find((c) => c.id === provisaoOrigemId) ?? null
+      : null
+  const provisaoMesmaContaCartao =
+    provisaoOrigemTipo === 'conta' &&
+    Boolean(provisaoContaObj) &&
+    Boolean(cartaoSelecionadoObj) &&
+    provisaoContaObj!.id === cartaoSelecionadoObj!.linked_account_id
+  const nomeOrigemProvisao =
+    provisaoOrigemTipo === 'reserva'
+      ? provisaoReservaObj?.name || 'Reserva'
+      : provisaoContaObj?.name || 'Conta'
 
   const mesFaturaPreview = escolherFaturaManual ? faturaManualMes : faturaAuto.month
   const anoFaturaPreview = escolherFaturaManual ? faturaManualAno : faturaAuto.year
@@ -384,6 +434,12 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
     setTerceiroTotal(false)
     setValorTerceiro('')
     setNomeTerceiro('')
+    setTemProvisao(false)
+    setProvisaoTotal(true)
+    setValorProvisao('')
+    setProvisaoOrigemTipo('reserva')
+    setProvisaoOrigemId('')
+    setGerarCoberturaPlanejamento(true)
     setRepetir(false)
     setStatusEfetivado(false)
   }
@@ -454,6 +510,79 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
         const baseMonth = escolherFaturaManual ? faturaManualMes : faturaAuto.month
         const diaCompra = Number(data.split('-')[2]) || 1
 
+        // Helper para gerar resgate ou transferência de cobertura no vencimento da fatura
+        const gerarCoberturaProvisaoSeAplicavel = async (params: {
+          valorCobertura: number
+          periodoYear: number
+          periodoMonth: number
+          invoiceId: string
+          txOrigemId: string | null
+          ruleId?: string | null
+          sufixo?: string
+        }) => {
+          if (
+            !temProvisao ||
+            params.valorCobertura <= 0 ||
+            !gerarCoberturaPlanejamento ||
+            provisaoMesmaContaCartao
+          ) {
+            return
+          }
+          const datasFat = getDatasFatura(
+            params.periodoYear,
+            params.periodoMonth,
+            cartaoSelecionadoObj.closing_day,
+            cartaoSelecionadoObj.due_day
+          )
+          const suf = params.sufixo || ''
+
+          if (provisaoOrigemTipo === 'reserva' && provisaoReservaObj) {
+            const { error: errCob } = await supabase!.from('transactions').insert({
+              user_id: userId,
+              kind: 'resgate_reserva',
+              description: `Cobertura ${cartaoSelecionadoObj.name} (${provisaoReservaObj.name}) • ${descricao.trim()}${suf}`,
+              amount: params.valorCobertura,
+              date: datasFat.vencimentoIso,
+              paid_date: null,
+              status: 'a_receber',
+              payment_method: 'transferencia',
+              account_id: cartaoSelecionadoObj.linked_account_id,
+              reserve_id: provisaoReservaObj.id,
+              card_id: cartaoSelecionadoObj.id,
+              invoice_id: params.invoiceId,
+              recurring_rule_id: params.ruleId || null,
+              related_transaction_id: params.txOrigemId,
+              show_in_planning: true,
+              notes: 'cobertura_fatura',
+            })
+            if (errCob) throw errCob
+          } else if (
+            provisaoOrigemTipo === 'conta' &&
+            provisaoContaObj &&
+            provisaoContaObj.id !== cartaoSelecionadoObj.linked_account_id
+          ) {
+            const { error: errCob } = await supabase!.from('transactions').insert({
+              user_id: userId,
+              kind: 'transferencia',
+              description: `Transferência cobertura ${cartaoSelecionadoObj.name} • ${descricao.trim()}${suf}`,
+              amount: params.valorCobertura,
+              date: datasFat.vencimentoIso,
+              paid_date: null,
+              status: 'pendente',
+              payment_method: 'transferencia',
+              account_id: provisaoContaObj.id,
+              destination_account_id: cartaoSelecionadoObj.linked_account_id,
+              card_id: cartaoSelecionadoObj.id,
+              invoice_id: params.invoiceId,
+              recurring_rule_id: params.ruleId || null,
+              related_transaction_id: params.txOrigemId,
+              show_in_planning: true,
+              notes: 'cobertura_fatura',
+            })
+            if (errCob) throw errCob
+          }
+        }
+
         // 1A. Assinatura / Recorrente mensal no cartão (valor cheio repete todo mês)
         if (assinaturaCartao) {
           const totalMeses =
@@ -509,6 +638,9 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
                 recurring_rule_id: ruleId,
                 third_party_amount: valorTerceiroNumerico,
                 third_party_name: temTerceiro ? nomeTerceiro.trim() || 'Terceiro' : null,
+                provision_amount: valorProvisaoNumerico,
+                provision_source_type: valorProvisaoNumerico > 0 ? provisaoOrigemTipo : null,
+                provision_source_name: valorProvisaoNumerico > 0 ? nomeOrigemProvisao : null,
                 show_in_planning: false,
                 notes: observacao.trim() ? `${observacao.trim()} • Assinatura mensal` : 'Assinatura mensal',
               })
@@ -544,6 +676,15 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
               })
               if (errReemb) throw errReemb
             }
+
+            await gerarCoberturaProvisaoSeAplicavel({
+              valorCobertura: valorProvisaoNumerico,
+              periodoYear: periodo.year,
+              periodoMonth: periodo.month,
+              invoiceId,
+              txOrigemId: txCriada?.id || null,
+              ruleId,
+            })
           }
 
           setLoading(false)
@@ -560,6 +701,7 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
 
         const valorParcelaBase = Number((valorNumerico / numParcelas).toFixed(2))
         const terceiroParcelaBase = Number((valorTerceiroNumerico / numParcelas).toFixed(2))
+        const provisaoParcelaBase = Number((valorProvisaoNumerico / numParcelas).toFixed(2))
 
         for (let i = 0; i < numParcelas; i++) {
           const periodo = adicionarMeses(baseYear, baseMonth, i)
@@ -582,6 +724,15 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
                     (valorTerceiroNumerico - terceiroParcelaBase * (numParcelas - 1)).toFixed(2)
                   )
                 : terceiroParcelaBase
+              : 0
+
+          const provisaoDaParcela =
+            valorProvisaoNumerico > 0
+              ? i === numParcelas - 1
+                ? Number(
+                    (valorProvisaoNumerico - provisaoParcelaBase * (numParcelas - 1)).toFixed(2)
+                  )
+                : provisaoParcelaBase
               : 0
 
           const dataParcela =
@@ -612,6 +763,9 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
               installment_total: numParcelas > 1 ? numParcelas : null,
               third_party_amount: terceiroDaParcela,
               third_party_name: temTerceiro ? nomeTerceiro.trim() || 'Terceiro' : null,
+              provision_amount: provisaoDaParcela,
+              provision_source_type: provisaoDaParcela > 0 ? provisaoOrigemTipo : null,
+              provision_source_name: provisaoDaParcela > 0 ? nomeOrigemProvisao : null,
               show_in_planning: false,
               notes: observacao.trim() || null,
             })
@@ -620,6 +774,8 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
 
           if (errTx) throw errTx
 
+          const sufixoParc = numParcelas > 1 ? ` (${i + 1}/${numParcelas})` : ''
+
           if (terceiroDaParcela > 0 && gerarAReceberPlanejamento) {
             const datasFat = getDatasFatura(
               periodo.year,
@@ -627,7 +783,6 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
               cartaoSelecionadoObj.closing_day,
               cartaoSelecionadoObj.due_day
             )
-            const sufixoParc = numParcelas > 1 ? ` (${i + 1}/${numParcelas})` : ''
             const { error: errReemb } = await supabase.from('transactions').insert({
               user_id: userId,
               kind: 'reembolso_terceiro',
@@ -647,6 +802,15 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
             })
             if (errReemb) throw errReemb
           }
+
+          await gerarCoberturaProvisaoSeAplicavel({
+            valorCobertura: provisaoDaParcela,
+            periodoYear: periodo.year,
+            periodoMonth: periodo.month,
+            invoiceId,
+            txOrigemId: txCriada?.id || null,
+            sufixo: sufixoParc,
+          })
         }
 
         setLoading(false)
@@ -1321,9 +1485,185 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
                             </label>
 
                             <p className="text-[10px] text-blue-400">
-                              Sua parte no Orçamento Mensal:{' '}
+                              Sua parte após terceiro:{' '}
                               <strong>
-                                {formatarMoedaBR(Math.max(0, valorNumerico - valorTerceiroNumerico))}
+                                {formatarMoedaBR(
+                                  Math.max(0, valorNumerico - valorTerceiroNumerico - valorProvisaoNumerico)
+                                )}
+                              </strong>
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Abater com provisão / reserva (Gasolina, Manut. Carro, Tablet, etc.) */}
+                      <div className="pt-2 border-t border-gray-800/80 space-y-2">
+                        <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={temProvisao}
+                            onChange={(e) => {
+                              const checked = e.target.checked
+                              setTemProvisao(checked)
+                              if (checked && !provisaoOrigemId) {
+                                if (reservas.length > 0) {
+                                  setProvisaoOrigemTipo('reserva')
+                                  setProvisaoOrigemId(reservas[0].id)
+                                } else if (contas.length > 0) {
+                                  setProvisaoOrigemTipo('conta')
+                                  setProvisaoOrigemId(contas[0].id)
+                                }
+                              }
+                            }}
+                            className="rounded bg-gray-800 border-gray-600 text-violet-500 cursor-pointer"
+                          />
+                          <PiggyBank className="w-3.5 h-3.5 text-violet-400" />
+                          <span>Abater com provisão / reserva (já separado)</span>
+                        </label>
+
+                        {temProvisao && (
+                          <div className="pl-5 space-y-2.5 text-xs">
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setProvisaoTotal(true)}
+                                className={`flex-1 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                  provisaoTotal
+                                    ? 'bg-violet-600/20 border-violet-500/40 text-violet-300'
+                                    : 'bg-[#1f2937] border-gray-700 text-gray-400'
+                                }`}
+                              >
+                                Total (100% da minha parte)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setProvisaoTotal(false)}
+                                className={`flex-1 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                  !provisaoTotal
+                                    ? 'bg-violet-600/20 border-violet-500/40 text-violet-300'
+                                    : 'bg-[#1f2937] border-gray-700 text-gray-400'
+                                }`}
+                              >
+                                Valor parcial
+                              </button>
+                            </div>
+
+                            {!provisaoTotal && (
+                              <div>
+                                <label className="block text-[10px] text-gray-400 mb-1">
+                                  Quanto abater com provisão? (R$)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={valorProvisao}
+                                  onChange={(e) => setValorProvisao(e.target.value)}
+                                  placeholder="0,00"
+                                  className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                />
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] text-gray-400 mb-1">
+                                  Tipo de origem
+                                </label>
+                                <div className="flex bg-[#1f2937] p-0.5 rounded-lg border border-gray-700 text-[11px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setProvisaoOrigemTipo('reserva')
+                                      setProvisaoOrigemId(reservas[0]?.id || '')
+                                    }}
+                                    className={`flex-1 py-1 rounded-md font-medium cursor-pointer ${
+                                      provisaoOrigemTipo === 'reserva'
+                                        ? 'bg-violet-600/30 text-violet-200'
+                                        : 'text-gray-400 hover:text-white'
+                                    }`}
+                                  >
+                                    Reserva
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setProvisaoOrigemTipo('conta')
+                                      setProvisaoOrigemId(contas[0]?.id || '')
+                                    }}
+                                    className={`flex-1 py-1 rounded-md font-medium cursor-pointer ${
+                                      provisaoOrigemTipo === 'conta'
+                                        ? 'bg-violet-600/30 text-violet-200'
+                                        : 'text-gray-400 hover:text-white'
+                                    }`}
+                                  >
+                                    Conta
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div>
+                                <label className="block text-[10px] text-gray-400 mb-1">
+                                  {provisaoOrigemTipo === 'reserva'
+                                    ? 'Qual reserva?'
+                                    : 'Qual conta?'}
+                                </label>
+                                <select
+                                  value={provisaoOrigemId}
+                                  onChange={(e) => setProvisaoOrigemId(e.target.value)}
+                                  className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-violet-500"
+                                >
+                                  {provisaoOrigemTipo === 'reserva' ? (
+                                    reservas.length === 0 ? (
+                                      <option value="">Nenhuma reserva criada</option>
+                                    ) : (
+                                      reservas.map((r) => (
+                                        <option key={r.id} value={r.id}>
+                                          {r.name} ({formatarMoedaBR(saldosReservas[r.id] ?? 0)})
+                                        </option>
+                                      ))
+                                    )
+                                  ) : (
+                                    contas.map((c) => (
+                                      <option key={c.id} value={c.id}>
+                                        {c.name} ({formatarMoedaBR(saldosContas[c.id] ?? 0)})
+                                      </option>
+                                    ))
+                                  )}
+                                </select>
+                              </div>
+                            </div>
+
+                            {provisaoMesmaContaCartao ? (
+                              <p className="text-[10px] text-gray-400">
+                                O dinheiro já está na conta vinculada ao cartão — vai abater da sua
+                                parte estimada sem gerar transferência extra.
+                              </p>
+                            ) : (
+                              <label className="flex items-center gap-2 text-gray-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={gerarCoberturaPlanejamento}
+                                  onChange={(e) => setGerarCoberturaPlanejamento(e.target.checked)}
+                                  className="rounded bg-gray-800 border-gray-600 text-violet-500 cursor-pointer"
+                                />
+                                <span>
+                                  {provisaoOrigemTipo === 'reserva'
+                                    ? 'Gerar resgate de cobertura no vencimento (Planejamento)'
+                                    : 'Gerar transferência prevista no vencimento (Planejamento)'}
+                                </span>
+                              </label>
+                            )}
+
+                            <p className="text-[10px] text-violet-300">
+                              Abatido por provisão:{' '}
+                              <strong>{formatarMoedaBR(valorProvisaoNumerico)}</strong> • Sua parte
+                              líquida no orçamento:{' '}
+                              <strong className="text-blue-300">
+                                {formatarMoedaBR(
+                                  Math.max(
+                                    0,
+                                    valorNumerico - valorTerceiroNumerico - valorProvisaoNumerico
+                                  )
+                                )}
                               </strong>
                             </p>
                           </div>

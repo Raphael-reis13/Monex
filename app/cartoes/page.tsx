@@ -160,6 +160,11 @@ export default function CartoesPage() {
   const [editCardContaId, setEditCardContaId] = useState('')
   const [isEditContaOpen, setIsEditContaOpen] = useState(false)
 
+  // MINI-MODAL 7: Detalhamento clicável de "A receber de terceiros" ou "Coberto por provisões"
+  const [detalheAbatimentoModal, setDetalheAbatimentoModal] = useState<
+    'terceiros' | 'provisoes' | null
+  >(null)
+
   const menuCartaoRef = useRef<HTMLDivElement>(null)
   const contaVinculadaRef = useRef<HTMLDivElement>(null)
   const contaPagamentoRef = useRef<HTMLDivElement>(null)
@@ -384,7 +389,13 @@ export default function CartoesPage() {
       const aReceberTerceiros = txsFatura
         .filter((tx) => tx.kind === 'despesa')
         .reduce((acc, tx) => acc + Number(tx.third_party_amount || 0), 0)
-      const suaParteEstimada = Math.max(0, faturaAtual - aReceberTerceiros)
+      const cobertoPorProvisoes = txsFatura
+        .filter((tx) => tx.kind === 'despesa')
+        .reduce((acc, tx) => acc + Number(tx.provision_amount || 0), 0)
+      const suaParteEstimada = Math.max(
+        0,
+        faturaAtual - aReceberTerceiros - cobertoPorProvisoes
+      )
 
       const ehAntesDoFechamento = Boolean(hojeIso && hojeIso < datas.fechamentoIso)
 
@@ -421,6 +432,7 @@ export default function CartoesPage() {
         valorPago,
         saldoAPagar,
         aReceberTerceiros,
+        cobertoPorProvisoes,
         suaParteEstimada,
         statusVisual,
         estaPagaTotalmente,
@@ -492,6 +504,7 @@ export default function CartoesPage() {
         faturaAtual: cartaoAtivoInfo.resumo.faturaAtual,
         saldoAPagar: cartaoAtivoInfo.resumo.saldoAPagar,
         aReceberTerceiros: cartaoAtivoInfo.resumo.aReceberTerceiros,
+        cobertoPorProvisoes: cartaoAtivoInfo.resumo.cobertoPorProvisoes,
         suaParteEstimada: cartaoAtivoInfo.resumo.suaParteEstimada,
         statusVisual: cartaoAtivoInfo.resumo.statusVisual,
         datas: cartaoAtivoInfo.resumo.datas,
@@ -508,7 +521,14 @@ export default function CartoesPage() {
       (acc, c) => acc + c.resumo.aReceberTerceiros,
       0
     )
-    const suaParteEstimada = Math.max(0, faturaAtual - aReceberTerceiros)
+    const cobertoPorProvisoes = cartoesComResumo.reduce(
+      (acc, c) => acc + c.resumo.cobertoPorProvisoes,
+      0
+    )
+    const suaParteEstimada = Math.max(
+      0,
+      faturaAtual - aReceberTerceiros - cobertoPorProvisoes
+    )
 
     return {
       titulo: 'Geral',
@@ -518,6 +538,7 @@ export default function CartoesPage() {
       faturaAtual,
       saldoAPagar,
       aReceberTerceiros,
+      cobertoPorProvisoes,
       suaParteEstimada,
       statusVisual: (faturaAtual === 0 ? 'fechada_zerada' : 'aberta') as StatusFaturaVisual,
       datas: null,
@@ -1319,6 +1340,12 @@ export default function CartoesPage() {
                                   Terceiro: {formatarMoedaBR(Number(tx.third_party_amount))}
                                 </span>
                               )}
+                              {Number(tx.provision_amount || 0) > 0 && (
+                                <span className="ml-2 text-[10px] text-violet-300 bg-violet-500/15 border border-violet-500/25 px-1.5 py-0.5 rounded">
+                                  Provisão{tx.provision_source_name ? ` • ${tx.provision_source_name}` : ''}:{' '}
+                                  {formatarMoedaBR(Number(tx.provision_amount))}
+                                </span>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 text-gray-300">
                               {isCredito
@@ -1388,12 +1415,34 @@ export default function CartoesPage() {
                       {formatarMoedaBR(painelAtual.faturaAtual)}
                     </span>
                   </div>
-                  <div className="flex justify-between py-1 border-b border-gray-800/40">
-                    <span className="text-gray-400">A receber de terceiros</span>
+                  <button
+                    type="button"
+                    onClick={() => setDetalheAbatimentoModal('terceiros')}
+                    title="Clique para ver o detalhamento de compras de terceiros nesta fatura"
+                    className="w-full flex justify-between items-center py-1 border-b border-gray-800/40 hover:bg-gray-800/30 rounded px-1 -mx-1 transition-colors cursor-pointer text-left"
+                  >
+                    <span className="text-gray-400 underline decoration-dotted underline-offset-2">
+                      A receber de terceiros
+                    </span>
                     <span className="text-blue-400 font-medium tabular-nums">
+                      {painelAtual.aReceberTerceiros > 0 ? '- ' : ''}
                       {formatarMoedaBR(painelAtual.aReceberTerceiros)}
                     </span>
-                  </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetalheAbatimentoModal('provisoes')}
+                    title="Clique para ver o detalhamento de valores cobertos por provisões/reservas"
+                    className="w-full flex justify-between items-center py-1 border-b border-gray-800/40 hover:bg-gray-800/30 rounded px-1 -mx-1 transition-colors cursor-pointer text-left"
+                  >
+                    <span className="text-gray-400 underline decoration-dotted underline-offset-2">
+                      Coberto por provisões
+                    </span>
+                    <span className="text-violet-300 font-medium tabular-nums">
+                      {painelAtual.cobertoPorProvisoes > 0 ? '- ' : ''}
+                      {formatarMoedaBR(painelAtual.cobertoPorProvisoes)}
+                    </span>
+                  </button>
                   <div className="flex justify-between pt-1 font-bold">
                     <span className="text-white">Sua parte estimada</span>
                     <span className="text-white tabular-nums">
@@ -1478,6 +1527,153 @@ export default function CartoesPage() {
           <span>{feedbackToast}</span>
         </div>
       )}
+
+      {/* MINI-MODAL 7: DETALHAMENTO DE TERCEIROS / PROVISÕES DA FATURA */}
+      {detalheAbatimentoModal && (() => {
+        const ehProvisao = detalheAbatimentoModal === 'provisoes'
+        const itens = painelAtual.txs.filter((tx) =>
+          tx.kind === 'despesa' &&
+          (ehProvisao
+            ? Number(tx.provision_amount || 0) > 0
+            : Number(tx.third_party_amount || 0) > 0)
+        )
+        const agrupado: Record<string, number> = {}
+        itens.forEach((tx) => {
+          const chave = ehProvisao
+            ? tx.provision_source_name ||
+              (tx.provision_source_type === 'conta' ? 'Conta bancária' : 'Reserva / Provisão')
+            : tx.third_party_name || 'Terceiro'
+          const val = ehProvisao
+            ? Number(tx.provision_amount || 0)
+            : Number(tx.third_party_amount || 0)
+          agrupado[chave] = Number(((agrupado[chave] || 0) + val).toFixed(2))
+        })
+        const gruposEntries = Object.entries(agrupado).sort((a, b) => b[1] - a[1])
+        const totalModal = ehProvisao
+          ? painelAtual.cobertoPorProvisoes
+          : painelAtual.aReceberTerceiros
+
+        return (
+          <div
+            onClick={() => setDetalheAbatimentoModal(null)}
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-[#111827] border border-gray-800 rounded-3xl w-full max-w-lg p-5 shadow-2xl flex flex-col max-h-[82vh]"
+            >
+              <div className="flex items-start justify-between gap-3 mb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    {ehProvisao ? 'Coberto por provisões' : 'A receber de terceiros'} •{' '}
+                    {painelAtual.titulo}
+                  </h2>
+                  <p className="text-[11px] text-gray-400 mt-0.5">
+                    {MESES_PT[mesSelecionado]} de {anoSelecionado} • Total abatido:{' '}
+                    <strong className={ehProvisao ? 'text-violet-300' : 'text-blue-400'}>
+                      {formatarMoedaBR(totalModal)}
+                    </strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetalheAbatimentoModal(null)}
+                  className="text-gray-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {gruposEntries.length > 0 && (
+                <div className="mb-3 bg-[#0b0f19] border border-gray-800 rounded-2xl p-3 space-y-1.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block">
+                    {ehProvisao ? 'Total a transferir por origem' : 'Total a receber por pessoa'}
+                  </span>
+                  <div className="space-y-1">
+                    {gruposEntries.map(([nome, soma]) => (
+                      <div key={nome} className="flex justify-between items-center text-xs">
+                        <span className="text-gray-200 font-medium">{nome}</span>
+                        <span
+                          className={`font-semibold tabular-nums ${
+                            ehProvisao ? 'text-violet-300' : 'text-blue-400'
+                          }`}
+                        >
+                          {formatarMoedaBR(soma)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex-1 min-h-0 overflow-y-auto pr-1 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full">
+                {itens.length === 0 ? (
+                  <p className="text-xs text-gray-500 py-8 text-center">
+                    {ehProvisao
+                      ? 'Nenhuma compra marcada como coberta por provisão nesta fatura.'
+                      : 'Nenhuma compra compartilhada com terceiros nesta fatura.'}
+                  </p>
+                ) : (
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-[#111827] border-b border-gray-800 text-[10px] uppercase tracking-wider text-gray-500">
+                      <tr>
+                        <th className="py-2 pr-2">Data</th>
+                        <th className="py-2 px-2">Descrição</th>
+                        <th className="py-2 px-2">{ehProvisao ? 'Origem' : 'Pessoa'}</th>
+                        <th className="py-2 pl-2 text-right">Abatido</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-800/50">
+                      {itens.map((tx) => {
+                        const valAbatido = ehProvisao
+                          ? Number(tx.provision_amount || 0)
+                          : Number(tx.third_party_amount || 0)
+                        const origemLabel = ehProvisao
+                          ? tx.provision_source_name ||
+                            (tx.provision_source_type === 'conta' ? 'Conta' : 'Reserva')
+                          : tx.third_party_name || 'Terceiro'
+                        const parc =
+                          tx.installment_total && tx.installment_total > 1
+                            ? ` (${tx.installment_number ?? 1}/${tx.installment_total})`
+                            : ''
+                        return (
+                          <tr key={tx.id} className="hover:bg-gray-800/30">
+                            <td className="py-2 pr-2 text-gray-400 tabular-nums">
+                              {formatarDataCurtaBR(tx.date)}
+                            </td>
+                            <td className="py-2 px-2 text-white font-medium">
+                              {tx.description}
+                              {parc}
+                            </td>
+                            <td className="py-2 px-2 text-gray-300">{origemLabel}</td>
+                            <td
+                              className={`py-2 pl-2 text-right font-semibold tabular-nums ${
+                                ehProvisao ? 'text-violet-300' : 'text-blue-400'
+                              }`}
+                            >
+                              {formatarMoedaBR(valAbatido)}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="mt-3 pt-2.5 border-t border-gray-800 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setDetalheAbatimentoModal(null)}
+                  className="px-4 py-1.5 rounded-xl bg-gray-800 hover:bg-gray-700 text-xs font-medium text-gray-200 cursor-pointer"
+                >
+                  Fechar
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
 
       {/* MODAL 1: NOVO CARTÃO */}
       {isModalNovoCartaoOpen && (

@@ -15,6 +15,7 @@ import {
   formatarDataCurtaBR,
   getDatasFatura,
   getUltimoDiaMesISO,
+  isResgateCoberturaFatura,
   montarDataDiaNoMes,
   parseValorBR,
 } from './monex-helpers'
@@ -421,6 +422,94 @@ describe('Monex — Resumo de Fatura (Terceiros + Adiantamentos + Estornos + Pag
 
     // 5000 - 1200 (parcelado) - 50 (assinatura já cobrada) = 3750 (os R$ 100 futuros da assinatura NÃO descontam!)
     expect(calcularLimiteDisponivelCartao(card, txs, hoje)).toBe(3750)
+  })
+
+  it('provisões (ex.: Gasolina, Manut. Carro) abatem Sua parte estimada sem reduzir a fatura total do banco', () => {
+    const card = criarCartao({ id: 'card-c6', closing_day: 4, due_day: 10 })
+    const invNov: DbCardInvoice = {
+      id: 'inv-nov',
+      user_id: 'user-1',
+      card_id: 'card-c6',
+      reference_year: 2026,
+      reference_month: 11,
+      closing_date: '2026-12-04',
+      due_date: '2026-12-10',
+      status: 'aberta',
+      paid_amount: 0,
+      paid_at: null,
+      paid_from_account_id: null,
+      created_at: '2026-11-04T00:00:00Z',
+    }
+    const txs: DbTransaction[] = [
+      criarTx({
+        id: 'c1',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+        amount: 1000,
+        date: '2026-11-10',
+      }),
+      criarTx({
+        id: 'c2',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+        amount: 600,
+        date: '2026-11-15',
+        provision_amount: 600,
+        provision_source_type: 'reserva',
+        provision_source_name: 'Gasolina',
+      }),
+      criarTx({
+        id: 'c3',
+        kind: 'despesa',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        invoice_id: 'inv-nov',
+        amount: 300,
+        date: '2026-11-18',
+        third_party_amount: 150,
+        third_party_name: 'Vitor',
+      }),
+    ]
+
+    const resumo = calcularResumoFaturaCiclo({
+      card,
+      year: 2026,
+      month1To12: 11,
+      transactions: txs,
+      invoices: [invNov],
+    })
+
+    // Fatura total do banco continua 1900; Terceiros = 150; Provisões = 600; Sua parte = 1150
+    expect(resumo.faturaAtual).toBe(1900)
+    expect(resumo.terceiros).toBe(150)
+    expect(resumo.provisoes).toBe(600)
+    expect(resumo.suaParteEstimada).toBe(1150)
+  })
+
+  it('diferencia resgate livre de resgate de cobertura de fatura (não duplica no Orçamento)', () => {
+    const resgateLivre = criarTx({
+      id: 'rl',
+      kind: 'resgate_reserva',
+      amount: 500,
+      status: 'concluida',
+      reserve_id: 'res-mudanca',
+    })
+    const resgateCobertura = criarTx({
+      id: 'rc',
+      kind: 'resgate_reserva',
+      amount: 600,
+      status: 'concluida',
+      reserve_id: 'res-gasolina',
+      related_transaction_id: 'c2',
+      notes: 'cobertura_fatura',
+    })
+
+    expect(isResgateCoberturaFatura(resgateLivre)).toBe(false)
+    expect(isResgateCoberturaFatura(resgateCobertura)).toBe(true)
   })
 })
 

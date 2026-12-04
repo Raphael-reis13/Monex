@@ -139,6 +139,9 @@ export interface DbTransaction {
   installment_total: number | null
   third_party_amount: number
   third_party_name: string | null
+  provision_amount?: number
+  provision_source_type?: 'reserva' | 'conta' | null
+  provision_source_name?: string | null
   related_transaction_id: string | null
   show_in_planning: boolean
   notes: string | null
@@ -374,10 +377,23 @@ export function calcularSaldoMesOrcamento(params: {
 }
 
 /**
+ * Identifica resgates de reserva gerados especificamente para cobrir compras
+ * já abatidas na fatura do cartão (`Coberto por provisões`).
+ * Eles movimentam o saldo real da reserva e da conta normalmente, mas NÃO somam
+ * na linha "Resgates de reservas" do Orçamento Mensal para evitar contagem dupla.
+ */
+export function isResgateCoberturaFatura(tx: DbTransaction): boolean {
+  return (
+    tx.kind === 'resgate_reserva' &&
+    (tx.notes === 'cobertura_fatura' || Boolean(tx.related_transaction_id))
+  )
+}
+
+/**
  * Resumo financeiro consolidado de uma fatura de cartão (Fonte Única de Verdade em `transactions`).
  * - Adiantamentos (antes do fechamento ou `notes === 'adiantamento'`) abatem `faturaAtual`.
  * - Estornos/cashbacks (`credito_fatura`) abatem `faturaAtual`.
- * - Parte de terceiros (`third_party_amount`) abate `suaParteEstimada`.
+ * - Parte de terceiros (`third_party_amount`) e provisões (`provision_amount`) abatem `suaParteEstimada`.
  * - Pagamentos após o fechamento abatem `saldoAPagar` sem apagar o valor gasto da fatura.
  */
 export function calcularResumoFaturaCiclo(params: {
@@ -402,6 +418,7 @@ export function calcularResumoFaturaCiclo(params: {
   let compras = 0
   let estornos = 0
   let terceiros = 0
+  let provisoes = 0
   let adiantamentos = 0
   let pagamentos = 0
 
@@ -422,6 +439,7 @@ export function calcularResumoFaturaCiclo(params: {
       if (tx.kind === 'despesa') {
         compras += Number(tx.amount) || 0
         terceiros += Number(tx.third_party_amount) || 0
+        provisoes += Number(tx.provision_amount) || 0
       } else {
         estornos += Number(tx.amount) || 0
       }
@@ -444,7 +462,10 @@ export function calcularResumoFaturaCiclo(params: {
   })
 
   const faturaAtual = Math.max(0, Number((compras - estornos - adiantamentos).toFixed(2)))
-  const suaParteEstimada = Math.max(0, Number((faturaAtual - terceiros).toFixed(2)))
+  const suaParteEstimada = Math.max(
+    0,
+    Number((faturaAtual - terceiros - provisoes).toFixed(2))
+  )
   const saldoAPagar = Math.max(0, Number((faturaAtual - pagamentos).toFixed(2)))
 
   return {
@@ -453,6 +474,7 @@ export function calcularResumoFaturaCiclo(params: {
     adiantamentos: Number(adiantamentos.toFixed(2)),
     pagamentos: Number(pagamentos.toFixed(2)),
     terceiros: Number(terceiros.toFixed(2)),
+    provisoes: Number(provisoes.toFixed(2)),
     faturaAtual,
     suaParteEstimada,
     saldoAPagar,

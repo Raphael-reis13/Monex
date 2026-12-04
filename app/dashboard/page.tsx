@@ -246,7 +246,8 @@ export default function DashboardPage() {
 
             if (tx.kind === 'despesa') {
               compras += Number(tx.amount) || 0
-              terceiros += Number(tx.third_party_amount) || 0
+              terceiros +=
+                (Number(tx.third_party_amount) || 0) + (Number(tx.provision_amount) || 0)
             } else {
               estornos += Number(tx.amount) || 0
             }
@@ -608,7 +609,8 @@ export default function DashboardPage() {
           ) {
             if (tx.kind === 'despesa') {
               compras += Number(tx.amount) || 0
-              terceiros += Number(tx.third_party_amount) || 0
+              terceiros +=
+                (Number(tx.third_party_amount) || 0) + (Number(tx.provision_amount) || 0)
             } else {
               estornos += Number(tx.amount) || 0
             }

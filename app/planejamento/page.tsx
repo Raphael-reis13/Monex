@@ -354,12 +354,17 @@ export default function PlanejamentoPage() {
       }
 
       const nomeConta = tx.account_id ? mapaContas[tx.account_id] || 'Conta' : 'Sem conta'
+      const nomeDestinoConta = tx.destination_account_id
+        ? mapaContas[tx.destination_account_id] || 'Conta'
+        : null
       const nomeReserva = tx.reserve_id ? mapaReservas[tx.reserve_id] || 'Reserva' : null
       const vinculoLabel =
         tx.kind === 'aporte_reserva' && nomeReserva
           ? `${nomeConta} → ${nomeReserva}`
           : tx.kind === 'resgate_reserva' && nomeReserva
           ? `${nomeReserva} → ${nomeConta}`
+          : tx.kind === 'transferencia' && nomeDestinoConta
+          ? `${nomeConta} → ${nomeDestinoConta}`
           : nomeConta
 
       const valor = Number(tx.amount) || 0
@@ -795,8 +800,11 @@ export default function PlanejamentoPage() {
     // Compromisso normal (`transactions`): atualiza status + valor + data efetiva da baixa!
     if (compromissoSelecionado.tx) {
       const tx = compromissoSelecionado.tx
-      const ehReserva = tx.kind === 'aporte_reserva' || tx.kind === 'resgate_reserva'
-      const novoStatus: TransactionStatus = ehReserva
+      const ehConcluidaKind =
+        tx.kind === 'aporte_reserva' ||
+        tx.kind === 'resgate_reserva' ||
+        tx.kind === 'transferencia'
+      const novoStatus: TransactionStatus = ehConcluidaKind
         ? 'concluida'
         : compromissoSelecionado.direcao === 'A receber'
         ? 'recebido'
