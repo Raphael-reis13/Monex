@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { disableDemoMode, isDemoMode, resetDemoData } from '@/lib/demo-store'
@@ -37,6 +37,20 @@ function extrairIniciais(nome: string, email: string): string {
   return (email.trim()[0] || 'U').toUpperCase()
 }
 
+const FAB_STORAGE_KEY = 'monex_fab_pos_v1'
+const FAB_SIZE = 48
+const FAB_MARGIN = 12
+
+function clampFabPosition(x: number, y: number): { x: number; y: number } {
+  if (typeof window === 'undefined') return { x, y }
+  const maxX = Math.max(FAB_MARGIN, window.innerWidth - FAB_SIZE - FAB_MARGIN)
+  const maxY = Math.max(FAB_MARGIN, window.innerHeight - FAB_SIZE - FAB_MARGIN)
+  return {
+    x: Math.min(Math.max(FAB_MARGIN, x), maxX),
+    y: Math.min(Math.max(FAB_MARGIN, y), maxY),
+  }
+}
+
 export default function Sidebar() {
   const [userId, setUserId] = useState<string | null>(null)
   const [userEmail, setUserEmail] = useState<string>('Carregando...')
@@ -45,8 +59,87 @@ export default function Sidebar() {
   const [modalPerfilAberto, setModalPerfilAberto] = useState(false)
   const [modalNovoAberto, setModalNovoAberto] = useState(false)
   const [menuMobileAberto, setMenuMobileAberto] = useState(false)
+  const [fabPos, setFabPos] = useState<{ x: number; y: number } | null>(null)
+  const [arrastandoFab, setArrastandoFab] = useState(false)
+  const dragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    originX: number
+    originY: number
+    moved: boolean
+  } | null>(null)
   const router = useRouter()
   const pathname = usePathname()
+
+  // Carrega posição salva do botão flutuante "+" no desktop e mantém dentro da janela ao redimensionar
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(FAB_STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as { x?: number; y?: number }
+        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+          setFabPos(clampFabPosition(parsed.x, parsed.y))
+        }
+      }
+    } catch {}
+
+    const handleResize = () => {
+      setFabPos((prev) => (prev ? clampFabPosition(prev.x, prev.y) : null))
+    }
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [])
+
+  const handleFabPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      moved: false,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
+  const handleFabPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    const dx = e.clientX - drag.startX
+    const dy = e.clientY - drag.startY
+    if (!drag.moved && Math.hypot(dx, dy) > 5) {
+      drag.moved = true
+      setArrastandoFab(true)
+    }
+    if (drag.moved) {
+      setFabPos(clampFabPosition(drag.originX + dx, drag.originY + dy))
+    }
+  }
+
+  const handleFabPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    dragRef.current = null
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+
+    if (drag.moved) {
+      setArrastandoFab(false)
+      const dx = e.clientX - drag.startX
+      const dy = e.clientY - drag.startY
+      const finalPos = clampFabPosition(drag.originX + dx, drag.originY + dy)
+      setFabPos(finalPos)
+      try {
+        window.localStorage.setItem(FAB_STORAGE_KEY, JSON.stringify(finalPos))
+      } catch {}
+    } else {
+      setModalNovoAberto(true)
+    }
+  }
 
   useEffect(() => {
     setModoDemo(isDemoMode())
@@ -443,6 +536,32 @@ export default function Sidebar() {
           </div>
         </div>
       )}
+
+      {/* =====================================================================
+          BOTÃO FLUTUANTE ARRASTÁVEL "+" NO DESKTOP (lg+) — Nova Movimentação global
+         ===================================================================== */}
+      <button
+        type="button"
+        onPointerDown={handleFabPointerDown}
+        onPointerMove={handleFabPointerMove}
+        onPointerUp={handleFabPointerUp}
+        onPointerCancel={() => {
+          dragRef.current = null
+          setArrastandoFab(false)
+        }}
+        style={
+          fabPos
+            ? { left: `${fabPos.x}px`, top: `${fabPos.y}px` }
+            : { right: '24px', bottom: '24px' }
+        }
+        aria-label="Nova movimentação (clique ou arraste para mover)"
+        title="Nova movimentação • clique para lançar ou arraste para reposicionar"
+        className={`hidden lg:flex fixed z-40 w-12 h-12 rounded-full bg-blue-600 hover:bg-blue-500 text-white shadow-xl shadow-blue-600/35 ring-2 ring-blue-400/30 items-center justify-center select-none touch-none transition-colors ${
+          arrastandoFab ? 'cursor-grabbing scale-105 shadow-2xl' : 'cursor-grab active:scale-95'
+        }`}
+      >
+        <Plus className="w-6 h-6 stroke-[2.5] pointer-events-none" />
+      </button>
 
       {/* Modais globais */}
       <ModalPerfil
