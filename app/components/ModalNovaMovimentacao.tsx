@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
+import { fetchAllTransactions } from '@/lib/fetch-all-transactions'
 import {
   DbAccount,
   DbBudgetCategory,
@@ -152,11 +153,10 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
         .select('*')
         .eq('is_archived', false)
         .order('created_at', { ascending: true }),
-      supabase
-        .from('transactions')
-        .select(
-          'id, kind, amount, date, status, payment_method, account_id, destination_account_id, card_id, reserve_id, destination_reserve_id, recurring_rule_id, notes'
-        ),
+      fetchAllTransactions(supabase, {
+        select:
+          'id, kind, amount, date, status, payment_method, account_id, destination_account_id, card_id, reserve_id, destination_reserve_id, recurring_rule_id, notes',
+      }),
     ])
 
     const listaContas = (resContas.data as DbAccount[]) ?? []

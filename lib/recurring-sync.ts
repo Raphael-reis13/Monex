@@ -1,4 +1,5 @@
 import { supabase } from '@/lib/supabase'
+import { fetchAllTransactions } from '@/lib/fetch-all-transactions'
 import {
   DbCardInvoice,
   DbCreditCard,
@@ -58,11 +59,10 @@ export async function sincronizarRecorrenciasContinuas(userId: string): Promise<
       const ruleIds = rules.map((r) => r.id)
 
       const [resTxs, resCards, resInvoices] = await Promise.all([
-        supabase!
-          .from('transactions')
-          .select('*')
-          .in('recurring_rule_id', ruleIds)
-          .order('date', { ascending: false }),
+        fetchAllTransactions(supabase!, {
+          inFilter: { column: 'recurring_rule_id', values: ruleIds },
+          orderBy: [{ column: 'date', ascending: false }],
+        }),
         supabase!.from('credit_cards').select('*').eq('is_archived', false),
         supabase!.from('card_invoices').select('*'),
       ])

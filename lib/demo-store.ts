@@ -204,6 +204,7 @@ class DemoQueryBuilder implements PromiseLike<QueryResult> {
   private filters: FilterFn[] = []
   private orders: Array<{ col: string; ascending: boolean }> = []
   private limitCount: number | null = null
+  private rangeSlice: { from: number; to: number } | null = null
   private returnSingle: 'single' | 'maybeSingle' | null = null
   private selectOpts: { count?: string; head?: boolean } = {}
   private selectColumns = '*'
@@ -316,6 +317,11 @@ class DemoQueryBuilder implements PromiseLike<QueryResult> {
     return this
   }
 
+  range(from: number, to: number) {
+    this.rangeSlice = { from, to }
+    return this
+  }
+
   single() {
     this.returnSingle = 'single'
     return this
@@ -364,7 +370,9 @@ class DemoQueryBuilder implements PromiseLike<QueryResult> {
       }
 
       const totalCount = rows.length
-      if (this.limitCount !== null) {
+      if (this.rangeSlice !== null) {
+        rows = rows.slice(this.rangeSlice.from, this.rangeSlice.to + 1)
+      } else if (this.limitCount !== null) {
         rows = rows.slice(0, this.limitCount)
       }
 

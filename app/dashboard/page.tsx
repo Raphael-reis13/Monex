@@ -6,6 +6,7 @@ import Sidebar from '@/app/components/Sidebar'
 import ModalNovaMovimentacao from '@/app/components/ModalNovaMovimentacao'
 import SeletorMesAno, { MESES_PT } from '@/app/components/SeletorMesAno'
 import { supabase } from '@/lib/supabase'
+import { fetchAllTransactions } from '@/lib/fetch-all-transactions'
 import {
   DbAccount,
   DbBudgetCategory,
@@ -143,11 +144,12 @@ export default function DashboardPage() {
         .eq('is_archived', false)
         .order('created_at', { ascending: true }),
       supabase.from('card_invoices').select('*'),
-      supabase
-        .from('transactions')
-        .select('*')
-        .order('date', { ascending: false })
-        .order('created_at', { ascending: false }),
+      fetchAllTransactions(supabase, {
+        orderBy: [
+          { column: 'date', ascending: false },
+          { column: 'created_at', ascending: false },
+        ],
+      }),
       supabase
         .from('reserves')
         .select('*')

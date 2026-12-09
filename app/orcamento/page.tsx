@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Sidebar from '@/app/components/Sidebar'
 import { supabase } from '@/lib/supabase'
+import { fetchAllTransactions } from '@/lib/fetch-all-transactions'
 import {
   DbAccount,
   DbBudgetCategory,
@@ -285,7 +286,7 @@ export default function OrcamentoPage() {
         .from('monthly_budget_estimates')
         .select('*')
         .eq('reference_year', anoSelecionado),
-      supabase.from('transactions').select('*'),
+      fetchAllTransactions(supabase),
       supabase
         .from('credit_cards')
         .select('*')
