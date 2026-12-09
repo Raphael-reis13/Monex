@@ -127,17 +127,15 @@ export default function MovimentacoesPage() {
   const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
   const [reservas, setReservas] = useState<DbReserve[]>([])
 
-  // Filtros
+  // Filtros acumuláveis (multi-seleção nas colunas)
   const [isModalOpen, setIsModalOpen] = useState(false)
   const [filtroAba, setFiltroAba] = useState<
     'Todos' | 'Receitas' | 'Despesas' | 'Transferências' | 'Cartões'
   >('Todos')
   const [busca, setBusca] = useState('')
-  const [filtroCategoriaId, setFiltroCategoriaId] = useState<string>('todas')
-  const [filtroContaCartao, setFiltroContaCartao] = useState<string>('todos')
-  const [filtroStatus, setFiltroStatus] = useState<'todos' | 'na_fatura' | TransactionStatus>(
-    'todos'
-  )
+  const [filtrosCategoriaIds, setFiltrosCategoriaIds] = useState<string[]>([])
+  const [filtrosContaCartao, setFiltrosContaCartao] = useState<string[]>([])
+  const [filtrosStatus, setFiltrosStatus] = useState<('na_fatura' | TransactionStatus)[]>([])
 
   // Paginação real
   const [linhasPorPagina, setLinhasPorPagina] = useState(10)
@@ -375,9 +373,38 @@ export default function MovimentacoesPage() {
     return { entradas, saidas, saldo: entradas - saidas }
   }, [transacoesPeriodo])
 
+  const toggleFiltroCategoria = (catId: string) => {
+    setFiltrosCategoriaIds((prev) =>
+      prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId]
+    )
+    setPaginaAtual(1)
+  }
+
+  const toggleFiltroContaCartao = (key: string) => {
+    setFiltrosContaCartao((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    )
+    setPaginaAtual(1)
+  }
+
+  const toggleFiltroStatus = (st: 'na_fatura' | TransactionStatus) => {
+    setFiltrosStatus((prev) =>
+      prev.includes(st) ? prev.filter((s) => s !== st) : [...prev, st]
+    )
+    setPaginaAtual(1)
+  }
+
+  const temFiltroColunaAtivo =
+    filtrosCategoriaIds.length > 0 ||
+    filtrosContaCartao.length > 0 ||
+    filtrosStatus.length > 0 ||
+    Boolean(busca.trim())
+
   const transacoesFiltradas = useMemo(() => {
     const termo = busca.trim().toLowerCase()
     return transacoesPeriodo.filter((tx) => {
+      const ehCompraCredito = tx.payment_method === 'credito' && tx.kind === 'despesa'
+
       if (filtroAba === 'Receitas') {
         const ehRec =
           tx.kind === 'receita' ||
@@ -386,8 +413,9 @@ export default function MovimentacoesPage() {
           (tx.kind === 'ajuste_saldo' && tx.status === 'recebido')
         if (!ehRec) return false
       } else if (filtroAba === 'Despesas') {
+        // Exclui compras individuais no crédito (ficam em Cartões), mas mantém Pagamento de fatura e despesas de conta
         const ehDesp =
-          tx.kind === 'despesa' ||
+          (tx.kind === 'despesa' && !ehCompraCredito) ||
           tx.kind === 'pagamento_fatura' ||
           tx.kind === 'investimento' ||
           (tx.kind === 'ajuste_saldo' && tx.status === 'pago')
@@ -401,38 +429,40 @@ export default function MovimentacoesPage() {
         if (!ehTransf) return false
       } else if (filtroAba === 'Cartões') {
         const ehCartao =
-          (tx.payment_method === 'credito' && tx.kind === 'despesa') ||
+          ehCompraCredito ||
           tx.kind === 'pagamento_fatura' ||
           tx.kind === 'credito_fatura'
         if (!ehCartao) return false
       }
 
-      if (filtroCategoriaId !== 'todas' && tx.category_id !== filtroCategoriaId) {
-        return false
-      }
-
-      if (filtroContaCartao !== 'todos') {
-        if (filtroContaCartao.startsWith('card:')) {
-          const id = filtroContaCartao.replace('card:', '')
-          if (tx.card_id !== id) return false
-        } else if (filtroContaCartao.startsWith('acc:')) {
-          const id = filtroContaCartao.replace('acc:', '')
-          if (tx.account_id !== id && tx.destination_account_id !== id) return false
-        }
-      }
-
-      if (filtroStatus !== 'todos') {
-        const ehNaFatura =
-          (tx.payment_method === 'credito' && tx.kind === 'despesa') ||
-          tx.kind === 'credito_fatura'
-        if (filtroStatus === 'na_fatura') {
-          if (!ehNaFatura) return false
-        } else if (filtroStatus === 'a_vencer') {
-          // Literalmente só os "A vencer" de contas bancárias (exclui compras "Na fatura")
-          if (ehNaFatura || tx.status !== 'a_vencer') return false
-        } else if (tx.status !== filtroStatus) {
+      if (filtrosCategoriaIds.length > 0) {
+        if (!tx.category_id || !filtrosCategoriaIds.includes(tx.category_id)) {
           return false
         }
+      }
+
+      if (filtrosContaCartao.length > 0) {
+        const bateContaCartao = filtrosContaCartao.some((sel) => {
+          if (sel.startsWith('card:')) {
+            return tx.card_id === sel.replace('card:', '')
+          }
+          if (sel.startsWith('acc:')) {
+            const id = sel.replace('acc:', '')
+            return tx.account_id === id || tx.destination_account_id === id
+          }
+          return false
+        })
+        if (!bateContaCartao) return false
+      }
+
+      if (filtrosStatus.length > 0) {
+        const ehNaFatura = ehCompraCredito || tx.kind === 'credito_fatura'
+        const bateStatus = filtrosStatus.some((st) => {
+          if (st === 'na_fatura') return ehNaFatura
+          if (st === 'a_vencer') return !ehNaFatura && tx.status === 'a_vencer'
+          return !ehNaFatura && tx.status === st
+        })
+        if (!bateStatus) return false
       }
 
       if (termo) {
@@ -448,9 +478,9 @@ export default function MovimentacoesPage() {
   }, [
     transacoesPeriodo,
     filtroAba,
-    filtroCategoriaId,
-    filtroContaCartao,
-    filtroStatus,
+    filtrosCategoriaIds,
+    filtrosContaCartao,
+    filtrosStatus,
     busca,
     mapaCategorias,
     mapaContas,
@@ -1055,7 +1085,23 @@ export default function MovimentacoesPage() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {temFiltroColunaAtivo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFiltrosCategoriaIds([])
+                    setFiltrosContaCartao([])
+                    setFiltrosStatus([])
+                    setBusca('')
+                    setPaginaAtual(1)
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium bg-gray-800/80 hover:bg-gray-700 border border-gray-700 text-gray-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                >
+                  <X className="w-3 h-3" /> Limpar filtros
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -1094,7 +1140,7 @@ export default function MovimentacoesPage() {
                     <th className="py-2.5 px-4">Data</th>
                     <th className="py-2.5 px-4">Descrição</th>
 
-                    {/* Filtro Categoria */}
+                    {/* Filtro Categoria (multi-seleção) */}
                     <th className="py-2.5 px-4 relative" data-mov-dropdown="true">
                       <button
                         type="button"
@@ -1102,50 +1148,56 @@ export default function MovimentacoesPage() {
                           setOpenDropdown(openDropdown === 'colCat' ? null : 'colCat')
                         }
                         className={`flex items-center gap-1 cursor-pointer hover:text-white ${
-                          filtroCategoriaId !== 'todas' ? 'text-blue-400' : ''
+                          filtrosCategoriaIds.length > 0 ? 'text-blue-400' : ''
                         }`}
                       >
-                        Categoria <ChevronDown className="w-3 h-3" />
+                        Categoria
+                        {filtrosCategoriaIds.length > 0 ? ` (${filtrosCategoriaIds.length})` : ''}{' '}
+                        <ChevronDown className="w-3 h-3" />
                       </button>
 
                       {openDropdown === 'colCat' && (
-                        <div className="absolute left-4 top-full mt-1 w-52 max-h-56 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 normal-case font-normal">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setFiltroCategoriaId('todas')
-                              setOpenDropdown(null)
-                              setPaginaAtual(1)
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
-                          >
-                            Todas as categorias
-                          </button>
+                        <div className="absolute left-4 top-full mt-1 w-56 max-h-64 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-1.5 z-30 normal-case font-normal space-y-0.5 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-600 [&::-webkit-scrollbar-thumb]:rounded-full">
+                          {filtrosCategoriaIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFiltrosCategoriaIds([])
+                                setPaginaAtual(1)
+                              }}
+                              className="w-full text-left px-2.5 py-1 text-[11px] text-blue-300 hover:bg-gray-700 rounded-lg cursor-pointer mb-1 border-b border-gray-700/80 pb-1.5"
+                            >
+                              Limpar seleção ({filtrosCategoriaIds.length})
+                            </button>
+                          )}
                           {categorias
                             .filter((c) => c.system_key !== 'cards_total')
-                            .map((c) => (
-                              <button
-                                key={c.id}
-                                type="button"
-                                onClick={() => {
-                                  setFiltroCategoriaId(c.id)
-                                  setOpenDropdown(null)
-                                  setPaginaAtual(1)
-                                }}
-                                className={`w-full text-left px-3 py-1.5 text-xs cursor-pointer ${
-                                  filtroCategoriaId === c.id
-                                    ? 'bg-blue-600/25 text-blue-400 font-medium'
-                                    : 'text-gray-200 hover:bg-gray-700'
-                                }`}
-                              >
-                                {c.name}
-                              </button>
-                            ))}
+                            .map((c) => {
+                              const marcado = filtrosCategoriaIds.includes(c.id)
+                              return (
+                                <label
+                                  key={c.id}
+                                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                    marcado
+                                      ? 'bg-blue-600/20 text-blue-300 font-medium'
+                                      : 'text-gray-200 hover:bg-gray-700'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={marcado}
+                                    onChange={() => toggleFiltroCategoria(c.id)}
+                                    className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer shrink-0"
+                                  />
+                                  <span className="truncate">{c.name}</span>
+                                </label>
+                              )
+                            })}
                         </div>
                       )}
                     </th>
 
-                    {/* Filtro Conta / Cartão */}
+                    {/* Filtro Conta / Cartão (multi-seleção) */}
                     <th className="py-2.5 px-4 relative" data-mov-dropdown="true">
                       <button
                         type="button"
@@ -1153,58 +1205,77 @@ export default function MovimentacoesPage() {
                           setOpenDropdown(openDropdown === 'colConta' ? null : 'colConta')
                         }
                         className={`flex items-center gap-1 cursor-pointer hover:text-white ${
-                          filtroContaCartao !== 'todos' ? 'text-blue-400' : ''
+                          filtrosContaCartao.length > 0 ? 'text-blue-400' : ''
                         }`}
                       >
-                        Conta / Cartão <ChevronDown className="w-3 h-3" />
+                        Conta / Cartão
+                        {filtrosContaCartao.length > 0 ? ` (${filtrosContaCartao.length})` : ''}{' '}
+                        <ChevronDown className="w-3 h-3" />
                       </button>
 
                       {openDropdown === 'colConta' && (
-                        <div className="absolute left-4 top-full mt-1 w-52 max-h-56 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 normal-case font-normal">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setFiltroContaCartao('todos')
-                              setOpenDropdown(null)
-                              setPaginaAtual(1)
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
-                          >
-                            Todas contas e cartões
-                          </button>
-                          {contas.map((c) => (
+                        <div className="absolute left-4 top-full mt-1 w-56 max-h-64 overflow-y-auto bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-1.5 z-30 normal-case font-normal space-y-0.5 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-600 [&::-webkit-scrollbar-thumb]:rounded-full">
+                          {filtrosContaCartao.length > 0 && (
                             <button
-                              key={c.id}
                               type="button"
                               onClick={() => {
-                                setFiltroContaCartao(`acc:${c.id}`)
-                                setOpenDropdown(null)
+                                setFiltrosContaCartao([])
                                 setPaginaAtual(1)
                               }}
-                              className="w-full text-left px-3 py-1.5 text-xs text-gray-200 hover:bg-gray-700 cursor-pointer"
+                              className="w-full text-left px-2.5 py-1 text-[11px] text-blue-300 hover:bg-gray-700 rounded-lg cursor-pointer mb-1 border-b border-gray-700/80 pb-1.5"
                             >
-                              Conta: {c.name}
+                              Limpar seleção ({filtrosContaCartao.length})
                             </button>
-                          ))}
-                          {cartoes.map((c) => (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => {
-                                setFiltroContaCartao(`card:${c.id}`)
-                                setOpenDropdown(null)
-                                setPaginaAtual(1)
-                              }}
-                              className="w-full text-left px-3 py-1.5 text-xs text-blue-300 hover:bg-gray-700 cursor-pointer"
-                            >
-                              Cartão: {c.name}
-                            </button>
-                          ))}
+                          )}
+                          {contas.map((c) => {
+                            const key = `acc:${c.id}`
+                            const marcado = filtrosContaCartao.includes(key)
+                            return (
+                              <label
+                                key={key}
+                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                  marcado
+                                    ? 'bg-blue-600/20 text-blue-300 font-medium'
+                                    : 'text-gray-200 hover:bg-gray-700'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={marcado}
+                                  onChange={() => toggleFiltroContaCartao(key)}
+                                  className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer shrink-0"
+                                />
+                                <span className="truncate">Conta: {c.name}</span>
+                              </label>
+                            )
+                          })}
+                          {cartoes.map((c) => {
+                            const key = `card:${c.id}`
+                            const marcado = filtrosContaCartao.includes(key)
+                            return (
+                              <label
+                                key={key}
+                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                  marcado
+                                    ? 'bg-blue-600/20 text-blue-300 font-medium'
+                                    : 'text-blue-300/90 hover:bg-gray-700'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={marcado}
+                                  onChange={() => toggleFiltroContaCartao(key)}
+                                  className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer shrink-0"
+                                />
+                                <span className="truncate">Cartão: {c.name}</span>
+                              </label>
+                            )
+                          })}
                         </div>
                       )}
                     </th>
 
-                    {/* Filtro Tipo / Status */}
+                    {/* Filtro Tipo / Status (multi-seleção + atalhos Em aberto / Efetivados) */}
                     <th className="py-2.5 px-4 relative" data-mov-dropdown="true">
                       <button
                         type="button"
@@ -1212,44 +1283,82 @@ export default function MovimentacoesPage() {
                           setOpenDropdown(openDropdown === 'colStatus' ? null : 'colStatus')
                         }
                         className={`flex items-center gap-1 cursor-pointer hover:text-white ${
-                          filtroStatus !== 'todos' ? 'text-blue-400' : ''
+                          filtrosStatus.length > 0 ? 'text-blue-400' : ''
                         }`}
                       >
-                        Tipo / Status <ChevronDown className="w-3 h-3" />
+                        Tipo / Status
+                        {filtrosStatus.length > 0 ? ` (${filtrosStatus.length})` : ''}{' '}
+                        <ChevronDown className="w-3 h-3" />
                       </button>
 
                       {openDropdown === 'colStatus' && (
-                        <div className="absolute left-4 top-full mt-1 w-44 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 normal-case font-normal">
+                        <div className="absolute left-4 top-full mt-1 w-52 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-1.5 z-30 normal-case font-normal space-y-1">
+                          <div className="grid grid-cols-2 gap-1 pb-1.5 border-b border-gray-700/80">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFiltrosStatus(['pendente', 'a_vencer', 'a_receber', 'atrasado'])
+                                setPaginaAtual(1)
+                              }}
+                              className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[11px] font-medium cursor-pointer"
+                            >
+                              Em aberto
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFiltrosStatus(['pago', 'recebido', 'concluida'])
+                                setPaginaAtual(1)
+                              }}
+                              className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[11px] font-medium cursor-pointer"
+                            >
+                              Efetivados
+                            </button>
+                          </div>
                           {(
                             [
-                              { v: 'todos', l: 'Todos os status' },
-                              { v: 'pago', l: 'Pago' },
-                              { v: 'recebido', l: 'Recebido' },
+                              { v: 'atrasado', l: 'Atrasado' },
                               { v: 'pendente', l: 'Pendente' },
                               { v: 'a_vencer', l: 'A vencer' },
                               { v: 'a_receber', l: 'A receber' },
                               { v: 'na_fatura', l: 'Na fatura' },
-                              { v: 'atrasado', l: 'Atrasado' },
+                              { v: 'pago', l: 'Pago' },
+                              { v: 'recebido', l: 'Recebido' },
                               { v: 'concluida', l: 'Concluída' },
-                            ] as const
-                          ).map((st) => (
+                            ] as { v: 'na_fatura' | TransactionStatus; l: string }[]
+                          ).map((st) => {
+                            const marcado = filtrosStatus.includes(st.v)
+                            return (
+                              <label
+                                key={st.v}
+                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                  marcado
+                                    ? 'bg-blue-600/20 text-blue-300 font-medium'
+                                    : 'text-gray-200 hover:bg-gray-700'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={marcado}
+                                  onChange={() => toggleFiltroStatus(st.v)}
+                                  className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer"
+                                />
+                                <span>{st.l}</span>
+                              </label>
+                            )
+                          })}
+                          {filtrosStatus.length > 0 && (
                             <button
-                              key={st.v}
                               type="button"
                               onClick={() => {
-                                setFiltroStatus(st.v)
-                                setOpenDropdown(null)
+                                setFiltrosStatus([])
                                 setPaginaAtual(1)
                               }}
-                              className={`w-full text-left px-3 py-1.5 text-xs cursor-pointer ${
-                                filtroStatus === st.v
-                                  ? 'bg-blue-600/25 text-blue-400 font-medium'
-                                  : 'text-gray-200 hover:bg-gray-700'
-                              }`}
+                              className="w-full mt-1 pt-1.5 border-t border-gray-700/80 text-center text-[11px] text-gray-400 hover:text-white cursor-pointer"
                             >
-                              {st.l}
+                              Limpar status
                             </button>
-                          ))}
+                          )}
                         </div>
                       )}
                     </th>

@@ -120,11 +120,16 @@ export default function PlanejamentoPage() {
   const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
   const [reservas, setReservas] = useState<DbReserve[]>([])
 
-  // Filtros
-  const [filtroTipo, setFiltroTipo] = useState<'Todos' | TipoCompromisso>('Todos')
+  // Filtros acumuláveis (multi-seleção) + período de vencimento
+  const [filtrosTipo, setFiltrosTipo] = useState<TipoCompromisso[]>([])
   const [busca, setBusca] = useState('')
-  const [filtroStatus, setFiltroStatus] = useState<'Todos' | StatusCompromisso>('Todos')
+  const [filtrosStatus, setFiltrosStatus] = useState<StatusCompromisso[]>([])
+  const [filtroDataInicio, setFiltroDataInicio] = useState('')
+  const [filtroDataFim, setFiltroDataFim] = useState('')
   const [isStatusDropdownOpen, setIsStatusDropdownOpen] = useState(false)
+  const [openColDropdown, setOpenColDropdown] = useState<'tipo' | 'vencimento' | 'status' | null>(
+    null
+  )
 
   // Mini-modal de ações dos 3 pontinhos
   const [compromissoSelecionado, setCompromissoSelecionado] =
@@ -168,7 +173,10 @@ export default function PlanejamentoPage() {
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
-      const target = event.target as Node
+      const target = event.target as HTMLElement
+      if (!target.closest('[data-plan-dropdown="true"]')) {
+        setOpenColDropdown(null)
+      }
       if (statusDropdownRef.current && !statusDropdownRef.current.contains(target)) {
         setIsStatusDropdownOpen(false)
       }
@@ -529,19 +537,49 @@ export default function PlanejamentoPage() {
     return { totalAPagar, totalPago, totalPendente, proximoLabel }
   }, [compromissosDoMes])
 
-  // Lista filtrada pela barra de filtros
+  // Helpers de toggle multi-seleção para Tipo e Status
+  const toggleFiltroTipo = (tipo: TipoCompromisso) => {
+    setFiltrosTipo((prev) =>
+      prev.includes(tipo) ? prev.filter((t) => t !== tipo) : [...prev, tipo]
+    )
+  }
+
+  const toggleFiltroStatus = (st: StatusCompromisso) => {
+    setFiltrosStatus((prev) =>
+      prev.includes(st) ? prev.filter((s) => s !== st) : [...prev, st]
+    )
+  }
+
+  const limparTodosFiltros = () => {
+    setFiltrosTipo([])
+    setFiltrosStatus([])
+    setFiltroDataInicio('')
+    setFiltroDataFim('')
+    setBusca('')
+  }
+
+  const temFiltroAtivo =
+    filtrosTipo.length > 0 ||
+    filtrosStatus.length > 0 ||
+    Boolean(filtroDataInicio) ||
+    Boolean(filtroDataFim) ||
+    Boolean(busca.trim())
+
+  // Lista filtrada pela barra de filtros e cabeçalhos de coluna
   const compromissosFiltrados = useMemo(() => {
     const termo = busca.trim().toLowerCase()
     return compromissosDoMes.filter((item) => {
-      if (filtroTipo !== 'Todos' && item.tipo !== filtroTipo) return false
-      if (filtroStatus !== 'Todos' && item.status !== filtroStatus) return false
+      if (filtrosTipo.length > 0 && !filtrosTipo.includes(item.tipo)) return false
+      if (filtrosStatus.length > 0 && !filtrosStatus.includes(item.status)) return false
+      if (filtroDataInicio && item.vencimento < filtroDataInicio) return false
+      if (filtroDataFim && item.vencimento > filtroDataFim) return false
       if (termo) {
         const texto = `${item.nome} ${item.tipo} ${item.origem} ${item.vinculo}`.toLowerCase()
         if (!texto.includes(termo)) return false
       }
       return true
     })
-  }, [compromissosDoMes, filtroTipo, filtroStatus, busca])
+  }, [compromissosDoMes, filtrosTipo, filtrosStatus, filtroDataInicio, filtroDataFim, busca])
 
   const statusAutomaticoPreview = useMemo(
     () => calcularStatusAutomatico(novoVencimento, novaDirecao, hojeIso),
@@ -1041,16 +1079,28 @@ export default function PlanejamentoPage() {
           </div>
 
           {/* Barra de Filtros */}
-          <div className="flex items-center justify-between gap-4 shrink-0">
-            <div className="flex items-center gap-2 shrink-0">
-              {(['Todos', 'Despesa', 'Cartão', 'Receita'] as const).map((tipoAba) => {
-                const isActive = filtroTipo === tipoAba
+          <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setFiltrosTipo([])}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                  filtrosTipo.length === 0
+                    ? 'bg-[#1f2937] border-blue-500/50 text-white shadow-sm'
+                    : 'bg-[#111827] border-gray-800/80 text-gray-400 hover:text-white hover:border-gray-700'
+                }`}
+              >
+                Todos
+              </button>
+              {(['Despesa', 'Cartão', 'Receita'] as const).map((tipoAba) => {
+                const isActive = filtrosTipo.includes(tipoAba)
                 return (
                   <button
                     key={tipoAba}
                     type="button"
-                    onClick={() => setFiltroTipo(tipoAba)}
-                    className={`px-4 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                    onClick={() => toggleFiltroTipo(tipoAba)}
+                    title="Clique para adicionar ou remover este tipo do filtro"
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
                       isActive
                         ? 'bg-[#1f2937] border-blue-500/50 text-white shadow-sm'
                         : 'bg-[#111827] border-gray-800/80 text-gray-400 hover:text-white hover:border-gray-700'
@@ -1062,8 +1112,8 @@ export default function PlanejamentoPage() {
               })}
             </div>
 
-            <div className="flex items-center justify-end gap-2.5 flex-1 min-w-0">
-              <div className="relative flex-1 max-w-md min-w-[260px]">
+            <div className="flex flex-wrap items-center justify-end gap-2 flex-1 min-w-0">
+              <div className="relative flex-1 max-w-md min-w-[200px]">
                 <Search className="w-3.5 h-3.5 text-gray-500 absolute left-3 top-2.5" />
                 <input
                   type="text"
@@ -1078,58 +1128,297 @@ export default function PlanejamentoPage() {
                 <button
                   type="button"
                   onClick={() => setIsStatusDropdownOpen((prev) => !prev)}
-                  className="bg-[#111827] border border-gray-800/80 hover:border-gray-700 px-3.5 py-1.5 rounded-xl text-xs text-gray-200 font-medium flex items-center gap-2 transition-colors cursor-pointer min-w-[144px] justify-between"
+                  className={`bg-[#111827] border px-3.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-2 transition-colors cursor-pointer min-w-[148px] justify-between ${
+                    filtrosStatus.length > 0
+                      ? 'border-blue-500/50 text-blue-300'
+                      : 'border-gray-800/80 hover:border-gray-700 text-gray-200'
+                  }`}
                 >
-                  <span>Status: {filtroStatus}</span>
-                  <ChevronDown className="w-3.5 h-3.5 text-gray-400" />
+                  <span className="truncate">
+                    {filtrosStatus.length === 0
+                      ? 'Status: Todos'
+                      : filtrosStatus.length === 1
+                      ? `Status: ${filtrosStatus[0]}`
+                      : `Status (${filtrosStatus.length})`}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-gray-400 shrink-0" />
                 </button>
 
                 {isStatusDropdownOpen && (
-                  <div className="absolute right-0 mt-1.5 w-44 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl py-1 z-30 overflow-hidden">
+                  <div className="absolute right-0 mt-1.5 w-52 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-1.5 z-30 space-y-1">
+                    <div className="grid grid-cols-2 gap-1 pb-1.5 border-b border-gray-700/80">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFiltrosStatus(['Pendente', 'A vencer', 'A receber', 'Atrasado'])
+                        }
+                        className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[11px] font-medium cursor-pointer"
+                      >
+                        Em aberto
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFiltrosStatus(['Pago', 'Recebido'])}
+                        className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[11px] font-medium cursor-pointer"
+                      >
+                        Quitados
+                      </button>
+                    </div>
                     {(
                       [
-                        'Todos',
-                        'Pago',
-                        'Recebido',
+                        'Atrasado',
                         'Pendente',
                         'A vencer',
                         'A receber',
-                        'Atrasado',
-                      ] as const
-                    ).map((st) => (
+                        'Pago',
+                        'Recebido',
+                      ] as StatusCompromisso[]
+                    ).map((st) => {
+                      const marcado = filtrosStatus.includes(st)
+                      return (
+                        <label
+                          key={st}
+                          className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition-colors ${
+                            marcado
+                              ? 'bg-blue-600/20 text-blue-300 font-medium'
+                              : 'text-gray-200 hover:bg-gray-700/80'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={marcado}
+                            onChange={() => toggleFiltroStatus(st)}
+                            className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer"
+                          />
+                          <span>{st}</span>
+                        </label>
+                      )
+                    })}
+                    {filtrosStatus.length > 0 && (
                       <button
-                        key={st}
                         type="button"
-                        onClick={() => {
-                          setFiltroStatus(st)
-                          setIsStatusDropdownOpen(false)
-                        }}
-                        className={`w-full text-left px-3.5 py-2 text-xs transition-colors cursor-pointer ${
-                          filtroStatus === st
-                            ? 'bg-blue-600/25 text-blue-400 font-medium'
-                            : 'text-gray-300 hover:bg-gray-700/80 hover:text-white'
-                        }`}
+                        onClick={() => setFiltrosStatus([])}
+                        className="w-full mt-1 pt-1.5 border-t border-gray-700/80 text-center text-[11px] text-gray-400 hover:text-white cursor-pointer"
                       >
-                        {st}
+                        Limpar status
                       </button>
-                    ))}
+                    )}
                   </div>
                 )}
               </div>
+
+              {temFiltroAtivo && (
+                <button
+                  type="button"
+                  onClick={limparTodosFiltros}
+                  className="px-2.5 py-1.5 rounded-xl bg-gray-800/80 hover:bg-gray-700 border border-gray-700 text-[11px] text-gray-300 hover:text-white flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <X className="w-3 h-3" /> Limpar filtros
+                </button>
+              )}
             </div>
           </div>
 
           {/* Tabela Principal de Compromissos */}
           <div className="bg-[#111827] border border-gray-800/80 rounded-2xl flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="flex-1 min-h-0 overflow-y-auto [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full">
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-auto [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full">
               <table className="w-full text-left border-collapse">
-                <thead className="sticky top-0 bg-[#111827] z-10 border-b border-gray-800">
+                <thead className="sticky top-0 bg-[#111827] z-20 border-b border-gray-800">
                   <tr className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">
                     <th className="py-2.5 px-4">Compromisso</th>
-                    <th className="py-2.5 px-4">Tipo</th>
-                    <th className="py-2.5 px-4">Vencimento</th>
+
+                    {/* Filtro coluna: Tipo (multi-seleção) */}
+                    <th className="py-2.5 px-4 relative" data-plan-dropdown="true">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenColDropdown(openColDropdown === 'tipo' ? null : 'tipo')
+                        }
+                        className={`flex items-center gap-1 cursor-pointer hover:text-white ${
+                          filtrosTipo.length > 0 ? 'text-blue-400' : ''
+                        }`}
+                      >
+                        Tipo{filtrosTipo.length > 0 ? ` (${filtrosTipo.length})` : ''}{' '}
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+                      {openColDropdown === 'tipo' && (
+                        <div className="absolute left-4 top-full mt-1 w-44 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-1.5 z-30 normal-case font-normal space-y-0.5">
+                          {(['Despesa', 'Cartão', 'Receita'] as TipoCompromisso[]).map((tp) => {
+                            const marcado = filtrosTipo.includes(tp)
+                            return (
+                              <label
+                                key={tp}
+                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                  marcado
+                                    ? 'bg-blue-600/20 text-blue-300 font-medium'
+                                    : 'text-gray-200 hover:bg-gray-700/80'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={marcado}
+                                  onChange={() => toggleFiltroTipo(tp)}
+                                  className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer"
+                                />
+                                <span>{tp}</span>
+                              </label>
+                            )
+                          })}
+                          {filtrosTipo.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setFiltrosTipo([])}
+                              className="w-full mt-1 pt-1.5 border-t border-gray-700/80 text-center text-[11px] text-gray-400 hover:text-white cursor-pointer"
+                            >
+                              Limpar tipo
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </th>
+
+                    {/* Filtro coluna: Vencimento (período inicial e final) */}
+                    <th className="py-2.5 px-4 relative" data-plan-dropdown="true">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenColDropdown(
+                            openColDropdown === 'vencimento' ? null : 'vencimento'
+                          )
+                        }
+                        className={`flex items-center gap-1 cursor-pointer hover:text-white ${
+                          filtroDataInicio || filtroDataFim ? 'text-blue-400' : ''
+                        }`}
+                      >
+                        Vencimento
+                        {filtroDataInicio || filtroDataFim ? ' •' : ''}{' '}
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+                      {openColDropdown === 'vencimento' && (
+                        <div className="absolute left-4 top-full mt-1 w-56 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-3 z-30 normal-case font-normal space-y-2.5">
+                          <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+                            Filtrar período de vencimento
+                          </p>
+                          <div>
+                            <label className="block text-[10px] text-gray-400 mb-1">De</label>
+                            <input
+                              type="date"
+                              value={filtroDataInicio}
+                              onChange={(e) => setFiltroDataInicio(e.target.value)}
+                              className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-gray-400 mb-1">Até</label>
+                            <input
+                              type="date"
+                              value={filtroDataFim}
+                              onChange={(e) => setFiltroDataFim(e.target.value)}
+                              className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500 cursor-pointer"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between pt-1 border-t border-gray-700/80">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFiltroDataInicio('')
+                                setFiltroDataFim('')
+                              }}
+                              className="text-[11px] text-gray-400 hover:text-white cursor-pointer"
+                            >
+                              Limpar período
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setOpenColDropdown(null)}
+                              className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium cursor-pointer"
+                            >
+                              Aplicar
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </th>
+
                     <th className="py-2.5 px-4">Valor</th>
-                    <th className="py-2.5 px-4">Status</th>
+
+                    {/* Filtro coluna: Status (multi-seleção + Em aberto / Quitados) */}
+                    <th className="py-2.5 px-4 relative" data-plan-dropdown="true">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenColDropdown(openColDropdown === 'status' ? null : 'status')
+                        }
+                        className={`flex items-center gap-1 cursor-pointer hover:text-white ${
+                          filtrosStatus.length > 0 ? 'text-blue-400' : ''
+                        }`}
+                      >
+                        Status{filtrosStatus.length > 0 ? ` (${filtrosStatus.length})` : ''}{' '}
+                        <ChevronDown className="w-3 h-3" />
+                      </button>
+                      {openColDropdown === 'status' && (
+                        <div className="absolute left-4 top-full mt-1 w-52 bg-[#1f2937] border border-gray-700 rounded-xl shadow-2xl p-1.5 z-30 normal-case font-normal space-y-1">
+                          <div className="grid grid-cols-2 gap-1 pb-1.5 border-b border-gray-700/80">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFiltrosStatus(['Pendente', 'A vencer', 'A receber', 'Atrasado'])
+                              }
+                              className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[11px] font-medium cursor-pointer"
+                            >
+                              Em aberto
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFiltrosStatus(['Pago', 'Recebido'])}
+                              className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[11px] font-medium cursor-pointer"
+                            >
+                              Quitados
+                            </button>
+                          </div>
+                          {(
+                            [
+                              'Atrasado',
+                              'Pendente',
+                              'A vencer',
+                              'A receber',
+                              'Pago',
+                              'Recebido',
+                            ] as StatusCompromisso[]
+                          ).map((st) => {
+                            const marcado = filtrosStatus.includes(st)
+                            return (
+                              <label
+                                key={st}
+                                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs cursor-pointer ${
+                                  marcado
+                                    ? 'bg-blue-600/20 text-blue-300 font-medium'
+                                    : 'text-gray-200 hover:bg-gray-700/80'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={marcado}
+                                  onChange={() => toggleFiltroStatus(st)}
+                                  className="rounded bg-gray-800 border-gray-600 text-blue-500 cursor-pointer"
+                                />
+                                <span>{st}</span>
+                              </label>
+                            )
+                          })}
+                          {filtrosStatus.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setFiltrosStatus([])}
+                              className="w-full mt-1 pt-1.5 border-t border-gray-700/80 text-center text-[11px] text-gray-400 hover:text-white cursor-pointer"
+                            >
+                              Limpar status
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </th>
+
                     <th className="py-2.5 px-4">Origem / Destino</th>
                     <th className="py-2.5 px-4 text-right w-14"></th>
                   </tr>
