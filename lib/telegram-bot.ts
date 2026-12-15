@@ -151,10 +151,89 @@ export async function baixarAudioTelegramBase64(params: {
   return { base64, mimeType }
 }
 
+interface GeminiModelMeta {
+  name?: string
+  supportedGenerationMethods?: string[]
+}
+
+let cacheModelosAtivos: { modelos: string[]; expiraEm: number } | null = null
+
+/**
+ * Filtra e ordena a lista retornada pelo endpoint oficial ListModels do Google,
+ * priorizando modelos Flash ativos compatíveis com generateContent (e evitando modelos
+ * de embedding, imagem, vídeo ou TTS).
+ */
+export function selecionarMelhoresModelosGemini(models: GeminiModelMeta[]): string[] {
+  const proibidos = [
+    'embedding',
+    'imagen',
+    'veo',
+    'tts',
+    'aqa',
+    'robotics',
+    'computer-use',
+    'image',
+    'native-audio',
+    'live',
+  ]
+
+  const validos = models
+    .filter((m) => {
+      if (!m.name || !m.supportedGenerationMethods?.includes('generateContent')) return false
+      const id = m.name.replace(/^models\//, '').toLowerCase()
+      if (!id.startsWith('gemini-')) return false
+      return !proibidos.some((p) => id.includes(p))
+    })
+    .map((m) => (m.name as string).replace(/^models\//, ''))
+
+  const score = (id: string): number => {
+    const low = id.toLowerCase()
+    let s = 0
+    if (low.includes('flash')) s += 100
+    if (low.includes('flash-lite')) s += 10
+    if (low.includes('latest')) s += 15
+    if (low.includes('preview') || low.includes('exp')) s -= 5
+    // Extrai versão numérica (ex: gemini-3.8-flash -> 3.8) para preferir gerações mais novas
+    const verMatch = low.match(/gemini-(\d+(?:\.\d+)?)/)
+    if (verMatch) {
+      s += parseFloat(verMatch[1]) * 10
+    }
+    return s
+  }
+
+  return Array.from(new Set(validos)).sort((a, b) => score(b) - score(a))
+}
+
+async function descobrirModelosGeminiAtivos(apiKey: string): Promise<string[]> {
+  if (cacheModelosAtivos && cacheModelosAtivos.expiraEm > Date.now()) {
+    return cacheModelosAtivos.modelos
+  }
+
+  try {
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+    })
+    if (!resp.ok) return []
+    const json = (await resp.json()) as { models?: GeminiModelMeta[] }
+    const ordenados = selecionarMelhoresModelosGemini(json.models ?? [])
+    if (ordenados.length > 0) {
+      cacheModelosAtivos = {
+        modelos: ordenados,
+        expiraEm: Date.now() + 15 * 60 * 1000,
+      }
+    }
+    return ordenados
+  } catch {
+    return []
+  }
+}
+
 /**
  * Chama a Gemini REST API (tier gratuito do Google AI Studio) para interpretar
  * uma mensagem em texto OU áudio em linguagem natural e devolver um JSON estruturado.
- * Faz fallback automático entre modelos rápidos gratuitos se algum estiver com 429/404/503.
+ * Faz descoberta automática via ListModels + fallback entre modelos Flash ativos
+ * (nunca mais quebra com HTTP 404 quando o Google aposenta uma versão antiga).
  */
 export async function interpretarMensagemComGemini(
   mensagem: string,
@@ -170,10 +249,25 @@ export async function interpretarMensagemComGemini(
     }
   }
 
-  const modeloPreferido = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim()
-  const modelosFallback = Array.from(
-    new Set([modeloPreferido, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'])
-  )
+  const modeloPreferido = (process.env.GEMINI_MODEL || '').trim()
+  const descobertos = await descobrirModelosGeminiAtivos(apiKey)
+  const candidatos = Array.from(
+    new Set([
+      ...(modeloPreferido && !descobertos.length ? [modeloPreferido] : []),
+      ...descobertos.slice(0, 5),
+      ...(modeloPreferido ? [modeloPreferido] : []),
+      'gemini-flash-latest',
+    ])
+  ).filter(Boolean)
+
+  // Se o modelo configurado na Vercel estiver na lista de ativos descobertos, coloca em 1º
+  if (modeloPreferido && descobertos.includes(modeloPreferido)) {
+    const idx = candidatos.indexOf(modeloPreferido)
+    if (idx > 0) {
+      candidatos.splice(idx, 1)
+      candidatos.unshift(modeloPreferido)
+    }
+  }
 
   const listaContas = ctx.contas.map((c) => `${c.name} (${c.account_type})`).join(', ') || 'nenhuma'
   const listaCartoes = ctx.cartoes.map((c) => c.name).join(', ') || 'nenhum'
@@ -236,11 +330,13 @@ ${entradaUsuario}`
     })
   }
 
+  let teve429 = false
+  let teveErroChave = 0
   let ultimoStatus = 0
   let ultimoMotivo = ''
   let rawText = ''
 
-  for (const model of modelosFallback) {
+  for (const model of candidatos) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent`
@@ -262,6 +358,7 @@ ${entradaUsuario}`
 
     if (!resp.ok) {
       ultimoStatus = resp.status
+      if (resp.status === 429) teve429 = true
       const errText = await resp.text().catch(() => '')
       console.error(`[Monex Telegram] Erro Gemini (${model}):`, resp.status, errText)
 
@@ -277,6 +374,7 @@ ${entradaUsuario}`
         continue
       }
       // Em 400/401/403 (chave inválida ou permissão), não adianta insistir em outros modelos
+      teveErroChave = resp.status
       break
     }
 
@@ -293,19 +391,19 @@ ${entradaUsuario}`
   }
 
   if (!rawText) {
-    if (ultimoStatus === 429) {
+    if (teveErroChave) {
+      return {
+        action: 'clarify',
+        reply_message: `A chave GEMINI_API_KEY foi recusada pelo Google (HTTP ${teveErroChave}${
+          ultimoMotivo ? ` • ${ultimoMotivo.slice(0, 60)}` : ''
+        }). Confira se ela foi copiada certinha na Vercel.`,
+      }
+    }
+    if (teve429) {
       return {
         action: 'clarify',
         reply_message:
           'A cota gratuita da Gemini API atingiu o limite temporário (HTTP 429). Aguarde 1 minuto ou confira o uso no Google AI Studio.',
-      }
-    }
-    if (ultimoStatus === 400 || ultimoStatus === 401 || ultimoStatus === 403) {
-      return {
-        action: 'clarify',
-        reply_message: `A chave GEMINI_API_KEY foi recusada pelo Google (HTTP ${ultimoStatus}${
-          ultimoMotivo ? ` • ${ultimoMotivo.slice(0, 60)}` : ''
-        }). Confira se ela foi copiada certinha na Vercel.`,
       }
     }
     return {

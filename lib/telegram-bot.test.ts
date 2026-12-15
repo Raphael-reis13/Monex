@@ -3,6 +3,7 @@ import {
   encontrarPorNomeAproximado,
   escaparHtmlTelegram,
   extrairCodigoVinculo,
+  selecionarMelhoresModelosGemini,
   verificarSecretTelegram,
 } from './telegram-bot'
 
@@ -31,5 +32,18 @@ describe('Monex — Telegram Bot Helpers (Segurança, HTML e Vínculo)', () => {
     expect(encontrarPorNomeAproximado(itens, 'c6')?.name).toBe('C6 Bank')
     expect(encontrarPorNomeAproximado(itens, 'alimentacao')?.name).toBe('Alimentação')
     expect(encontrarPorNomeAproximado(itens, 'bradesco')).toBeNull()
+  })
+
+  it('seleciona modelos Flash ativos do ListModels e ignora embedding/imagen/tts', () => {
+    const lista = selecionarMelhoresModelosGemini([
+      { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+      { name: 'models/gemini-3.5-pro', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-3.5-flash-tts', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+    ])
+    expect(lista).not.toContain('text-embedding-004')
+    expect(lista).not.toContain('gemini-3.5-flash-tts')
+    expect(lista[0]).toMatch(/flash/)
   })
 })
