@@ -275,6 +275,16 @@ export default function CartoesPage() {
     carregarDados()
   }, [carregarDados])
 
+  useEffect(() => {
+    const onGlobalUpdate = (e: Event) => {
+      void carregarDados()
+      const msg = (e as CustomEvent<{ message?: string }>).detail?.message
+      if (msg) mostrarFeedback(msg)
+    }
+    window.addEventListener('monex:data-updated', onGlobalUpdate)
+    return () => window.removeEventListener('monex:data-updated', onGlobalUpdate)
+  }, [carregarDados])
+
   const contasBancarias = useMemo(
     () => contas.filter((c) => c.account_type !== 'especie'),
     [contas]

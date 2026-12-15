@@ -333,6 +333,16 @@ export default function OrcamentoPage() {
     carregarDados()
   }, [carregarDados])
 
+  useEffect(() => {
+    const onGlobalUpdate = (e: Event) => {
+      void carregarDados()
+      const msg = (e as CustomEvent<{ message?: string }>).detail?.message
+      if (msg) mostrarFeedback(msg)
+    }
+    window.addEventListener('monex:data-updated', onGlobalUpdate)
+    return () => window.removeEventListener('monex:data-updated', onGlobalUpdate)
+  }, [carregarDados])
+
   const anosDisponiveis = useMemo(
     () => [anoCorrenteReal - 1, anoCorrenteReal, anoCorrenteReal + 1, anoCorrenteReal + 2],
     [anoCorrenteReal]

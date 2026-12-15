@@ -74,21 +74,26 @@ export default function Sidebar() {
 
   // Carrega posição salva do botão flutuante "+" no desktop e mantém dentro da janela ao redimensionar
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(FAB_STORAGE_KEY)
-      if (raw) {
-        const parsed = JSON.parse(raw) as { x?: number; y?: number }
-        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
-          setFabPos(clampFabPosition(parsed.x, parsed.y))
+    const timer = window.setTimeout(() => {
+      try {
+        const raw = window.localStorage.getItem(FAB_STORAGE_KEY)
+        if (raw) {
+          const parsed = JSON.parse(raw) as { x?: number; y?: number }
+          if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+            setFabPos(clampFabPosition(parsed.x, parsed.y))
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }, 0)
 
     const handleResize = () => {
       setFabPos((prev) => (prev ? clampFabPosition(prev.x, prev.y) : null))
     }
     window.addEventListener('resize', handleResize)
-    return () => window.removeEventListener('resize', handleResize)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('resize', handleResize)
+    }
   }, [])
 
   const handleFabPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -142,14 +147,21 @@ export default function Sidebar() {
   }
 
   useEffect(() => {
-    setModoDemo(isDemoMode())
+    let ativo = true
+    const initTimer = window.setTimeout(() => {
+      if (!ativo) return
+      setModoDemo(isDemoMode())
+      if (!supabase) {
+        setUserEmail('Supabase não configurado')
+      }
+    }, 0)
 
     if (!supabase) {
-      setUserEmail('Supabase não configurado')
-      return
+      return () => {
+        ativo = false
+        window.clearTimeout(initTimer)
+      }
     }
-
-    let ativo = true
 
     const carregarNomePerfil = async (uid: string, fallbackName: string) => {
       try {
@@ -208,6 +220,7 @@ export default function Sidebar() {
 
     return () => {
       ativo = false
+      window.clearTimeout(initTimer)
       subscription.unsubscribe()
     }
   }, [router])
@@ -576,9 +589,13 @@ export default function Sidebar() {
       <ModalNovaMovimentacao
         isOpen={modalNovoAberto}
         onClose={() => setModalNovoAberto(false)}
-        onSuccess={() => {
+        onSuccess={(msg) => {
           setModalNovoAberto(false)
-          window.location.reload()
+          window.dispatchEvent(
+            new CustomEvent('monex:data-updated', {
+              detail: { message: msg || 'Movimentação registrada com sucesso!' },
+            })
+          )
         }}
       />
     </>

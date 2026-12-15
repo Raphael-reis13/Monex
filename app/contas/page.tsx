@@ -259,6 +259,16 @@ export default function ContasPage() {
     carregarDados()
   }, [carregarDados])
 
+  useEffect(() => {
+    const onGlobalUpdate = (e: Event) => {
+      void carregarDados()
+      const msg = (e as CustomEvent<{ message?: string }>).detail?.message
+      if (msg) mostrarFeedback(msg)
+    }
+    window.addEventListener('monex:data-updated', onGlobalUpdate)
+    return () => window.removeEventListener('monex:data-updated', onGlobalUpdate)
+  }, [carregarDados])
+
   const contasComSaldo = useMemo(() => {
     return contas.map((conta, idx) => {
       const saldoReal = calcularSaldoRealConta(conta, transacoes)

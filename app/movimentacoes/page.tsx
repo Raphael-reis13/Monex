@@ -37,6 +37,7 @@ import {
   RotateCcw,
   Search,
   Trash2,
+  Users,
   X,
 } from 'lucide-react'
 
@@ -158,6 +159,13 @@ export default function MovimentacoesPage() {
   const [criandoCatEdit, setCriandoCatEdit] = useState(false)
   const [confirmandoBaixaNegativa, setConfirmandoBaixaNegativa] = useState(false)
 
+  // Edição de compra de terceiro / divisão em compras no cartão já lançadas
+  const [editTemTerceiro, setEditTemTerceiro] = useState(false)
+  const [editTerceiroTotal, setEditTerceiroTotal] = useState(false)
+  const [editValorTerceiro, setEditValorTerceiro] = useState('')
+  const [editNomeTerceiro, setEditNomeTerceiro] = useState('')
+  const [editGerarReembolso, setEditGerarReembolso] = useState(true)
+
   // Edição de provisão em compras no cartão já lançadas
   const [editTemProvisao, setEditTemProvisao] = useState(false)
   const [editProvisaoTotal, setEditProvisaoTotal] = useState(true)
@@ -248,6 +256,17 @@ export default function MovimentacoesPage() {
       void carregarDados()
     }, 0)
     return () => window.clearTimeout(timer)
+  }, [carregarDados])
+
+  // Atualiza dados sem recarregar a página quando o botão flutuante global (+) salva uma movimentação
+  useEffect(() => {
+    const onGlobalUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ message?: string }>).detail
+      void carregarDados()
+      if (detail?.message) mostrarFeedback(detail.message)
+    }
+    window.addEventListener('monex:data-updated', onGlobalUpdate)
+    return () => window.removeEventListener('monex:data-updated', onGlobalUpdate)
   }, [carregarDados])
 
   const mapaContas = useMemo(() => {
@@ -507,11 +526,24 @@ export default function MovimentacoesPage() {
     setNovaCatEditPaiId('')
     setConfirmandoBaixaNegativa(false)
 
+    // Carrega dados atuais de compra de terceiro / divisão se for compra no cartão
+    const valorTotalTx = Number(tx.amount || 0)
+    const tercVal = Number(tx.third_party_amount || 0)
+    setEditTemTerceiro(tercVal > 0)
+    setEditTerceiroTotal(tercVal > 0 && Math.abs(tercVal - valorTotalTx) < 0.01)
+    setEditValorTerceiro(tercVal > 0 ? tercVal.toFixed(2).replace('.', ',') : '')
+    setEditNomeTerceiro(tx.third_party_name || '')
+    const temReembolsoExistente = transacoes.some(
+      (t) => t.related_transaction_id === tx.id && t.kind === 'reembolso_terceiro'
+    )
+    setEditGerarReembolso(tercVal > 0 ? temReembolsoExistente : true)
+
     // Carrega dados atuais de provisão se for compra no cartão
+    // Só marca "Total (100%)" quando a provisão cobre 100% do valor total da compra;
+    // quando for parcial (mesmo completando o restante após terceiro), abre em "Parcial" exibindo o valor exato.
     const provVal = Number(tx.provision_amount || 0)
-    const restanteAposTerc = Math.max(0, Number(tx.amount) - Number(tx.third_party_amount || 0))
     setEditTemProvisao(provVal > 0)
-    setEditProvisaoTotal(provVal <= 0 || Math.abs(provVal - restanteAposTerc) < 0.01)
+    setEditProvisaoTotal(provVal <= 0 || Math.abs(provVal - valorTotalTx) < 0.01)
     setEditValorProvisao(provVal > 0 ? provVal.toFixed(2).replace('.', ',') : '')
     const tipoOrig = tx.provision_source_type === 'conta' ? 'conta' : 'reserva'
     setEditProvisaoTipo(tipoOrig)
@@ -593,7 +625,9 @@ export default function MovimentacoesPage() {
       payloadComum.category_id = editCategoryId || null
     }
 
-    // Cálculo da provisão quando for compra no cartão de crédito
+    // Cálculo de terceiro e provisão quando for compra no cartão de crédito
+    let terceiroValorFinal = 0
+    let terceiroNomeFinal: string | null = null
     let provisaoValorFinal = 0
     let provisaoTipoFinal: 'reserva' | 'conta' | null = null
     let provisaoNomeFinal: string | null = null
@@ -607,11 +641,19 @@ export default function MovimentacoesPage() {
         : null
 
     if (ehCreditoCompra) {
+      if (editTemTerceiro) {
+        terceiroValorFinal = editTerceiroTotal
+          ? valorNum
+          : Math.min(valorNum, parseValorBR(editValorTerceiro))
+        if (terceiroValorFinal > 0) {
+          terceiroNomeFinal = editNomeTerceiro.trim() || 'Terceiro'
+        }
+      }
+      payloadComum.third_party_amount = terceiroValorFinal
+      payloadComum.third_party_name = terceiroNomeFinal
+
       if (editTemProvisao) {
-        const restante = Math.max(
-          0,
-          Number((valorNum - Number(txSelecionada.third_party_amount || 0)).toFixed(2))
-        )
+        const restante = Math.max(0, Number((valorNum - terceiroValorFinal).toFixed(2)))
         provisaoValorFinal = editProvisaoTotal
           ? restante
           : Math.min(restante, parseValorBR(editValorProvisao))
@@ -682,19 +724,58 @@ export default function MovimentacoesPage() {
       }
     }
 
-    // Sincroniza transações vinculadas de cobertura de fatura (remove pendentes antigas e recria se ativo)
+    // Sincroniza transações vinculadas de reembolso de terceiro e cobertura de fatura
+    // (remove somente pendências não efetivadas e recria com os novos valores/nomes)
     if (ehCreditoCompra && txSelecionada.card_id) {
       const cardObj = cartoes.find((c) => c.id === txSelecionada.card_id)
       const idsAfetados = afetadas.map((t) => t.id)
+      const statusPendentes: TransactionStatus[] = ['pendente', 'a_vencer', 'a_receber', 'atrasado']
+
+      const idsComReembolsoEfetivado = new Set(
+        transacoes
+          .filter(
+            (t) =>
+              t.related_transaction_id &&
+              idsAfetados.includes(t.related_transaction_id) &&
+              t.kind === 'reembolso_terceiro' &&
+              isStatusEfetivado(t.status)
+          )
+          .map((t) => t.related_transaction_id as string)
+      )
+      const idsComCoberturaEfetivada = new Set(
+        transacoes
+          .filter(
+            (t) =>
+              t.related_transaction_id &&
+              idsAfetados.includes(t.related_transaction_id) &&
+              t.notes === 'cobertura_fatura' &&
+              isStatusEfetivado(t.status)
+          )
+          .map((t) => t.related_transaction_id as string)
+      )
+
       if (idsAfetados.length > 0) {
-        await supabase
-          .from('transactions')
-          .delete()
-          .in('related_transaction_id', idsAfetados)
-          .eq('notes', 'cobertura_fatura')
+        await Promise.all([
+          supabase
+            .from('transactions')
+            .delete()
+            .in('related_transaction_id', idsAfetados)
+            .eq('kind', 'reembolso_terceiro')
+            .in('status', statusPendentes),
+          supabase
+            .from('transactions')
+            .delete()
+            .in('related_transaction_id', idsAfetados)
+            .eq('notes', 'cobertura_fatura')
+            .in('status', statusPendentes),
+        ])
       }
 
-      if (cardObj && provisaoValorFinal > 0 && editGerarCobertura) {
+      if (
+        cardObj &&
+        ((terceiroValorFinal > 0 && editGerarReembolso) ||
+          (provisaoValorFinal > 0 && editGerarCobertura))
+      ) {
         const {
           data: { session },
         } = await supabase.auth.getSession()
@@ -704,7 +785,7 @@ export default function MovimentacoesPage() {
             faturaMap[f.id] = f
           })
 
-          const novasCoberturas: Record<string, unknown>[] = []
+          const novasVinculadas: Record<string, unknown>[] = []
           afetadas.forEach((txAfet) => {
             const inv = txAfet.invoice_id ? faturaMap[txAfet.invoice_id] : null
             const dataRef = txAfet.id === txSelecionada.id ? editData : txAfet.date
@@ -720,53 +801,84 @@ export default function MovimentacoesPage() {
                 ? ` (${txAfet.installment_number ?? 1}/${txAfet.installment_total})`
                 : ''
 
-            if (editProvisaoTipo === 'reserva' && reservaProvObj) {
-              novasCoberturas.push({
+            if (
+              terceiroValorFinal > 0 &&
+              editGerarReembolso &&
+              !idsComReembolsoEfetivado.has(txAfet.id)
+            ) {
+              novasVinculadas.push({
                 user_id: session.user.id,
-                kind: 'resgate_reserva',
-                description: `Cobertura ${cardObj.name} (${reservaProvObj.name}) • ${editDescricao.trim()}${suf}`,
-                amount: provisaoValorFinal,
+                kind: 'reembolso_terceiro',
+                description: `Reembolso ${terceiroNomeFinal || 'terceiro'} • ${editDescricao.trim()}${suf}`,
+                amount: terceiroValorFinal,
                 date: vencIso,
                 paid_date: null,
                 status: 'a_receber',
-                payment_method: 'transferencia',
+                payment_method: 'pix',
                 account_id: cardObj.linked_account_id,
-                reserve_id: reservaProvObj.id,
                 card_id: cardObj.id,
                 invoice_id: txAfet.invoice_id,
                 recurring_rule_id: txAfet.recurring_rule_id,
+                third_party_name: terceiroNomeFinal || 'Terceiro',
                 related_transaction_id: txAfet.id,
                 show_in_planning: true,
-                notes: 'cobertura_fatura',
+                notes: 'Reembolso de compra compartilhada no cartão (não conta como receita no Orçamento)',
               })
-            } else if (
-              editProvisaoTipo === 'conta' &&
-              contaProvObj &&
-              contaProvObj.id !== cardObj.linked_account_id
+            }
+
+            if (
+              provisaoValorFinal > 0 &&
+              editGerarCobertura &&
+              !idsComCoberturaEfetivada.has(txAfet.id)
             ) {
-              novasCoberturas.push({
-                user_id: session.user.id,
-                kind: 'transferencia',
-                description: `Transferência cobertura ${cardObj.name} • ${editDescricao.trim()}${suf}`,
-                amount: provisaoValorFinal,
-                date: vencIso,
-                paid_date: null,
-                status: 'pendente',
-                payment_method: 'transferencia',
-                account_id: contaProvObj.id,
-                destination_account_id: cardObj.linked_account_id,
-                card_id: cardObj.id,
-                invoice_id: txAfet.invoice_id,
-                recurring_rule_id: txAfet.recurring_rule_id,
-                related_transaction_id: txAfet.id,
-                show_in_planning: true,
-                notes: 'cobertura_fatura',
-              })
+              if (editProvisaoTipo === 'reserva' && reservaProvObj) {
+                novasVinculadas.push({
+                  user_id: session.user.id,
+                  kind: 'resgate_reserva',
+                  description: `Cobertura ${cardObj.name} (${reservaProvObj.name}) • ${editDescricao.trim()}${suf}`,
+                  amount: provisaoValorFinal,
+                  date: vencIso,
+                  paid_date: null,
+                  status: 'a_receber',
+                  payment_method: 'transferencia',
+                  account_id: cardObj.linked_account_id,
+                  reserve_id: reservaProvObj.id,
+                  card_id: cardObj.id,
+                  invoice_id: txAfet.invoice_id,
+                  recurring_rule_id: txAfet.recurring_rule_id,
+                  related_transaction_id: txAfet.id,
+                  show_in_planning: true,
+                  notes: 'cobertura_fatura',
+                })
+              } else if (
+                editProvisaoTipo === 'conta' &&
+                contaProvObj &&
+                contaProvObj.id !== cardObj.linked_account_id
+              ) {
+                novasVinculadas.push({
+                  user_id: session.user.id,
+                  kind: 'transferencia',
+                  description: `Transferência cobertura ${cardObj.name} • ${editDescricao.trim()}${suf}`,
+                  amount: provisaoValorFinal,
+                  date: vencIso,
+                  paid_date: null,
+                  status: 'pendente',
+                  payment_method: 'transferencia',
+                  account_id: contaProvObj.id,
+                  destination_account_id: cardObj.linked_account_id,
+                  card_id: cardObj.id,
+                  invoice_id: txAfet.invoice_id,
+                  recurring_rule_id: txAfet.recurring_rule_id,
+                  related_transaction_id: txAfet.id,
+                  show_in_planning: true,
+                  notes: 'cobertura_fatura',
+                })
+              }
             }
           })
 
-          if (novasCoberturas.length > 0) {
-            await supabase.from('transactions').insert(novasCoberturas)
+          if (novasVinculadas.length > 0) {
+            await supabase.from('transactions').insert(novasVinculadas)
           }
         }
       }
@@ -1576,7 +1688,7 @@ export default function MovimentacoesPage() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="bg-[#111827] border border-gray-800 rounded-3xl w-full max-w-md p-6 shadow-2xl"
+            className="bg-[#111827] border border-gray-800 rounded-3xl w-full max-w-md max-h-[90vh] overflow-y-auto p-6 shadow-2xl [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full"
           >
             <div className="flex justify-between items-start mb-4">
               <div>
@@ -1587,6 +1699,9 @@ export default function MovimentacoesPage() {
                 <p className="text-[11px] text-gray-400 mt-0.5">
                   {getTipoLabel(txSelecionada).label} •{' '}
                   {getStatusInfo(txSelecionada, mapaFaturas).label}
+                  {txSelecionada.card_id && mapaCartoes[txSelecionada.card_id]
+                    ? ` • ${mapaCartoes[txSelecionada.card_id]}`
+                    : ''}
                 </p>
               </div>
               <button
@@ -1839,158 +1954,298 @@ export default function MovimentacoesPage() {
                   </div>
                 )}
 
-              {/* Provisão / Cobertura em compras no cartão já lançadas */}
+              {/* Compra de terceiro + Provisão / Cobertura em compras no cartão já lançadas */}
               {txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa' && (() => {
                 const cardObj = cartoes.find((c) => c.id === txSelecionada.card_id)
                 const mesmaContaCartao =
                   editProvisaoTipo === 'conta' &&
                   Boolean(cardObj) &&
                   editProvisaoOrigemId === cardObj?.linked_account_id
+                const valorCompraNum = parseValorBR(editValor)
+                const terceiroPreview = editTemTerceiro
+                  ? editTerceiroTotal
+                    ? valorCompraNum
+                    : Math.min(valorCompraNum, parseValorBR(editValorTerceiro))
+                  : 0
+                const restanteAposTerceiro = Math.max(
+                  0,
+                  Number((valorCompraNum - terceiroPreview).toFixed(2))
+                )
+                const provisaoPreview = editTemProvisao
+                  ? editProvisaoTotal
+                    ? restanteAposTerceiro
+                    : Math.min(restanteAposTerceiro, parseValorBR(editValorProvisao))
+                  : 0
+                const suaPartePreview = Math.max(
+                  0,
+                  Number((valorCompraNum - terceiroPreview - provisaoPreview).toFixed(2))
+                )
                 return (
-                  <div className="bg-[#1f2937]/40 border border-gray-700/60 p-3 rounded-xl space-y-2.5 text-xs">
-                    <label className="flex items-center gap-2 text-gray-200 cursor-pointer font-medium">
-                      <input
-                        type="checkbox"
-                        checked={editTemProvisao}
-                        onChange={(e) => {
-                          const c = e.target.checked
-                          setEditTemProvisao(c)
-                          if (c && !editProvisaoOrigemId) {
-                            if (reservas.length > 0) {
-                              setEditProvisaoTipo('reserva')
-                              setEditProvisaoOrigemId(reservas[0].id)
-                            } else if (contas.length > 0) {
-                              setEditProvisaoTipo('conta')
-                              setEditProvisaoOrigemId(contas[0].id)
+                  <div className="space-y-3">
+                    {/* Bloco 1: Compra de terceiro / dividir valor */}
+                    <div className="bg-[#1f2937]/40 border border-gray-700/60 p-3 rounded-xl space-y-2.5 text-xs">
+                      <label className="flex items-center gap-2 text-gray-200 cursor-pointer font-medium">
+                        <input
+                          type="checkbox"
+                          checked={editTemTerceiro}
+                          onChange={(e) => {
+                            const c = e.target.checked
+                            setEditTemTerceiro(c)
+                            if (c && !editValorTerceiro && !editTerceiroTotal) {
+                              setEditTerceiroTotal(false)
                             }
-                          }
-                        }}
-                        className="rounded bg-gray-800 border-gray-600 text-violet-500 cursor-pointer"
-                      />
-                      <PiggyBank className="w-3.5 h-3.5 text-violet-400" />
-                      <span>Abater com provisão / reserva (já separado)</span>
-                    </label>
+                          }}
+                          className="rounded bg-gray-800 border-gray-600 text-sky-500 cursor-pointer"
+                        />
+                        <Users className="w-3.5 h-3.5 text-sky-400" />
+                        <span>Compra de terceiro / dividir valor</span>
+                      </label>
 
-                    {editTemProvisao && (
-                      <div className="pl-5 space-y-2">
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setEditProvisaoTotal(true)}
-                            className={`flex-1 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                              editProvisaoTotal
-                                ? 'bg-violet-600/20 border-violet-500/40 text-violet-300'
-                                : 'bg-[#111827] border-gray-700 text-gray-400'
-                            }`}
-                          >
-                            Total (100%)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditProvisaoTotal(false)}
-                            className={`flex-1 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                              !editProvisaoTotal
-                                ? 'bg-violet-600/20 border-violet-500/40 text-violet-300'
-                                : 'bg-[#111827] border-gray-700 text-gray-400'
-                            }`}
-                          >
-                            Parcial
-                          </button>
-                        </div>
-
-                        {!editProvisaoTotal && (
-                          <div>
-                            <label className="block text-[10px] text-gray-400 mb-1">
-                              Valor abatido (R$)
-                            </label>
-                            <input
-                              type="text"
-                              value={editValorProvisao}
-                              onChange={(e) => setEditValorProvisao(e.target.value)}
-                              placeholder="0,00"
-                              className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                            />
-                          </div>
-                        )}
-
-                        <div className="grid grid-cols-2 gap-2">
-                          <div className="flex bg-[#111827] p-0.5 rounded-lg border border-gray-700 text-[11px]">
+                      {editTemTerceiro && (
+                        <div className="pl-5 space-y-2">
+                          <div className="flex gap-2">
                             <button
                               type="button"
-                              onClick={() => {
-                                setEditProvisaoTipo('reserva')
-                                setEditProvisaoOrigemId(reservas[0]?.id || '')
-                              }}
-                              className={`flex-1 py-1 rounded-md font-medium cursor-pointer ${
-                                editProvisaoTipo === 'reserva'
-                                  ? 'bg-violet-600/30 text-violet-200'
-                                  : 'text-gray-400 hover:text-white'
+                              onClick={() => setEditTerceiroTotal(true)}
+                              className={`flex-1 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                editTerceiroTotal
+                                  ? 'bg-sky-600/20 border-sky-500/40 text-sky-300'
+                                  : 'bg-[#111827] border-gray-700 text-gray-400'
                               }`}
                             >
-                              Reserva
+                              Total (100%)
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                setEditProvisaoTipo('conta')
-                                setEditProvisaoOrigemId(contas[0]?.id || '')
-                              }}
-                              className={`flex-1 py-1 rounded-md font-medium cursor-pointer ${
-                                editProvisaoTipo === 'conta'
-                                  ? 'bg-violet-600/30 text-violet-200'
-                                  : 'text-gray-400 hover:text-white'
+                              onClick={() => setEditTerceiroTotal(false)}
+                              className={`flex-1 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                !editTerceiroTotal
+                                  ? 'bg-sky-600/20 border-sky-500/40 text-sky-300'
+                                  : 'bg-[#111827] border-gray-700 text-gray-400'
                               }`}
                             >
-                              Conta
+                              Parcial
                             </button>
                           </div>
 
-                          <select
-                            value={editProvisaoOrigemId}
-                            onChange={(e) => setEditProvisaoOrigemId(e.target.value)}
-                            className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-violet-500"
-                          >
-                            {editProvisaoTipo === 'reserva' ? (
-                              reservas.length === 0 ? (
-                                <option value="">Sem reservas</option>
-                              ) : (
-                                reservas.map((r) => (
-                                  <option key={r.id} value={r.id}>
-                                    {r.name} ({formatarMoedaBR(saldosReservas[r.id] ?? 0)})
-                                  </option>
-                                ))
-                              )
-                            ) : (
-                              contas
-                                .filter((c) => !c.is_archived)
-                                .map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name} ({formatarMoedaBR(saldosContas[c.id] ?? 0)})
-                                  </option>
-                                ))
+                          <div className="grid grid-cols-2 gap-2">
+                            {!editTerceiroTotal && (
+                              <div>
+                                <label className="block text-[10px] text-gray-400 mb-1">
+                                  Valor do terceiro (R$)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editValorTerceiro}
+                                  onChange={(e) => setEditValorTerceiro(e.target.value)}
+                                  placeholder="0,00"
+                                  className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                />
+                              </div>
                             )}
-                          </select>
-                        </div>
+                            <div className={editTerceiroTotal ? 'col-span-2' : ''}>
+                              <label className="block text-[10px] text-gray-400 mb-1">
+                                Quem vai pagar
+                              </label>
+                              <input
+                                type="text"
+                                value={editNomeTerceiro}
+                                onChange={(e) => setEditNomeTerceiro(e.target.value)}
+                                placeholder="Ex: Mãe, Namorada, Amigo..."
+                                className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                              />
+                            </div>
+                          </div>
 
-                        {mesmaContaCartao ? (
-                          <p className="text-[10px] text-gray-400">
-                            Dinheiro já está na conta vinculada ao cartão — apenas abate da sua parte estimada.
-                          </p>
-                        ) : (
                           <label className="flex items-center gap-2 text-gray-300 cursor-pointer text-[11px]">
                             <input
                               type="checkbox"
-                              checked={editGerarCobertura}
-                              onChange={(e) => setEditGerarCobertura(e.target.checked)}
-                              className="rounded bg-gray-800 border-gray-600 text-violet-500 cursor-pointer"
+                              checked={editGerarReembolso}
+                              onChange={(e) => setEditGerarReembolso(e.target.checked)}
+                              className="rounded bg-gray-800 border-gray-600 text-sky-500 cursor-pointer"
                             />
-                            <span>
-                              {editProvisaoTipo === 'reserva'
-                                ? 'Sincronizar resgate de cobertura no Planejamento'
-                                : 'Sincronizar transferência prevista no Planejamento'}
-                            </span>
+                            <span>Sincronizar &quot;A receber&quot; no Planejamento</span>
                           </label>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Bloco 2: Provisão / Cobertura */}
+                    <div className="bg-[#1f2937]/40 border border-gray-700/60 p-3 rounded-xl space-y-2.5 text-xs">
+                      <label className="flex items-center gap-2 text-gray-200 cursor-pointer font-medium">
+                        <input
+                          type="checkbox"
+                          checked={editTemProvisao}
+                          onChange={(e) => {
+                            const c = e.target.checked
+                            setEditTemProvisao(c)
+                            if (c && !editProvisaoOrigemId) {
+                              if (reservas.length > 0) {
+                                setEditProvisaoTipo('reserva')
+                                setEditProvisaoOrigemId(reservas[0].id)
+                              } else if (contas.length > 0) {
+                                setEditProvisaoTipo('conta')
+                                setEditProvisaoOrigemId(contas[0].id)
+                              }
+                            }
+                          }}
+                          className="rounded bg-gray-800 border-gray-600 text-violet-500 cursor-pointer"
+                        />
+                        <PiggyBank className="w-3.5 h-3.5 text-violet-400" />
+                        <span>Abater com provisão / reserva (já separado)</span>
+                      </label>
+
+                      {editTemProvisao && (
+                        <div className="pl-5 space-y-2">
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditProvisaoTotal(true)}
+                              className={`flex-1 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                editProvisaoTotal
+                                  ? 'bg-violet-600/20 border-violet-500/40 text-violet-300'
+                                  : 'bg-[#111827] border-gray-700 text-gray-400'
+                              }`}
+                            >
+                              {terceiroPreview > 0
+                                ? `Restante (${formatarMoedaBR(restanteAposTerceiro)})`
+                                : 'Total (100%)'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditProvisaoTotal(false)}
+                              className={`flex-1 py-1 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                !editProvisaoTotal
+                                  ? 'bg-violet-600/20 border-violet-500/40 text-violet-300'
+                                  : 'bg-[#111827] border-gray-700 text-gray-400'
+                              }`}
+                            >
+                              Parcial
+                            </button>
+                          </div>
+
+                          {!editProvisaoTotal && (
+                            <div>
+                              <label className="block text-[10px] text-gray-400 mb-1">
+                                Valor abatido (R$)
+                              </label>
+                              <input
+                                type="text"
+                                value={editValorProvisao}
+                                onChange={(e) => setEditValorProvisao(e.target.value)}
+                                placeholder="0,00"
+                                className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                              />
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="flex bg-[#111827] p-0.5 rounded-lg border border-gray-700 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditProvisaoTipo('reserva')
+                                  setEditProvisaoOrigemId(reservas[0]?.id || '')
+                                }}
+                                className={`flex-1 py-1 rounded-md font-medium cursor-pointer ${
+                                  editProvisaoTipo === 'reserva'
+                                    ? 'bg-violet-600/30 text-violet-200'
+                                    : 'text-gray-400 hover:text-white'
+                                }`}
+                              >
+                                Reserva
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditProvisaoTipo('conta')
+                                  setEditProvisaoOrigemId(contas[0]?.id || '')
+                                }}
+                                className={`flex-1 py-1 rounded-md font-medium cursor-pointer ${
+                                  editProvisaoTipo === 'conta'
+                                    ? 'bg-violet-600/30 text-violet-200'
+                                    : 'text-gray-400 hover:text-white'
+                                }`}
+                              >
+                                Conta
+                              </button>
+                            </div>
+
+                            <select
+                              value={editProvisaoOrigemId}
+                              onChange={(e) => setEditProvisaoOrigemId(e.target.value)}
+                              className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-violet-500"
+                            >
+                              {editProvisaoTipo === 'reserva' ? (
+                                reservas.length === 0 ? (
+                                  <option value="">Sem reservas</option>
+                                ) : (
+                                  reservas.map((r) => (
+                                    <option key={r.id} value={r.id}>
+                                      {r.name} ({formatarMoedaBR(saldosReservas[r.id] ?? 0)})
+                                    </option>
+                                  ))
+                                )
+                              ) : (
+                                contas
+                                  .filter((c) => !c.is_archived)
+                                  .map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.name} ({formatarMoedaBR(saldosContas[c.id] ?? 0)})
+                                    </option>
+                                  ))
+                              )}
+                            </select>
+                          </div>
+
+                          {mesmaContaCartao ? (
+                            <p className="text-[10px] text-gray-400">
+                              Dinheiro já está na conta vinculada ao cartão — apenas abate da sua parte estimada.
+                            </p>
+                          ) : (
+                            <label className="flex items-center gap-2 text-gray-300 cursor-pointer text-[11px]">
+                              <input
+                                type="checkbox"
+                                checked={editGerarCobertura}
+                                onChange={(e) => setEditGerarCobertura(e.target.checked)}
+                                className="rounded bg-gray-800 border-gray-600 text-violet-500 cursor-pointer"
+                              />
+                              <span>
+                                {editProvisaoTipo === 'reserva'
+                                  ? 'Sincronizar resgate de cobertura no Planejamento'
+                                  : 'Sincronizar transferência prevista no Planejamento'}
+                              </span>
+                            </label>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Resumo em tempo real da divisão da compra */}
+                    {(terceiroPreview > 0 || provisaoPreview > 0) && (
+                      <div className="bg-[#0d1322] border border-gray-800 rounded-xl px-3 py-2 text-[11px] space-y-1">
+                        <div className="flex justify-between text-gray-400">
+                          <span>Total da compra</span>
+                          <span className="tabular-nums text-white font-medium">
+                            {formatarMoedaBR(valorCompraNum)}
+                          </span>
+                        </div>
+                        {terceiroPreview > 0 && (
+                          <div className="flex justify-between text-sky-400">
+                            <span>Terceiro ({editNomeTerceiro.trim() || 'Terceiro'})</span>
+                            <span className="tabular-nums">- {formatarMoedaBR(terceiroPreview)}</span>
+                          </div>
                         )}
+                        {provisaoPreview > 0 && (
+                          <div className="flex justify-between text-violet-400">
+                            <span>Provisão ({editProvisaoTipo === 'reserva' ? 'Reserva' : 'Conta'})</span>
+                            <span className="tabular-nums">- {formatarMoedaBR(provisaoPreview)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between pt-1 border-t border-gray-800 text-amber-300 font-semibold">
+                          <span>Sua parte líquida na fatura</span>
+                          <span className="tabular-nums">{formatarMoedaBR(suaPartePreview)}</span>
+                        </div>
                       </div>
                     )}
                   </div>
