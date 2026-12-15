@@ -11,6 +11,11 @@ export interface DbProfile {
   city: string | null
   state: string | null
   preferred_currency: PreferredCurrency
+  telegram_chat_id?: string | null
+  telegram_username?: string | null
+  telegram_verified_at?: string | null
+  telegram_link_code?: string | null
+  telegram_link_expires_at?: string | null
   updated_at: string
   created_at: string
 }

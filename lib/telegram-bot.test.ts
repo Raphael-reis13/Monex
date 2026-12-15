@@ -1,0 +1,35 @@
+import { describe, expect, it } from 'vitest'
+import {
+  encontrarPorNomeAproximado,
+  escaparHtmlTelegram,
+  extrairCodigoVinculo,
+  verificarSecretTelegram,
+} from './telegram-bot'
+
+describe('Monex — Telegram Bot Helpers (Segurança, HTML e Vínculo)', () => {
+  it('valida corretamente o secret token oficial do webhook do Telegram', () => {
+    expect(verificarSecretTelegram('monex_segredo_2026', 'monex_segredo_2026')).toBe(true)
+    expect(verificarSecretTelegram('errado', 'monex_segredo_2026')).toBe(false)
+    expect(verificarSecretTelegram(null, 'monex_segredo_2026')).toBe(false)
+    expect(verificarSecretTelegram('', '')).toBe(false)
+  })
+
+  it('escapa caracteres especiais de HTML com segurança', () => {
+    expect(escaparHtmlTelegram('Loja C&A <Promo>')).toBe('Loja C&amp;A &lt;Promo&gt;')
+  })
+
+  it('extrai código de vínculo MONEX-XXXXXX inclusive via /start', () => {
+    expect(extrairCodigoVinculo('MONEX-AB12CD')).toBe('MONEX-AB12CD')
+    expect(extrairCodigoVinculo('/start MONEX-AB12CD')).toBe('MONEX-AB12CD')
+    expect(extrairCodigoVinculo('meu código é monex ab12cd')).toBe('MONEX-AB12CD')
+    expect(extrairCodigoVinculo('Gastei 50 no mercado')).toBeNull()
+  })
+
+  it('encontra contas/cartões/categorias ignorando acentos e maiúsculas', () => {
+    const itens = [{ name: 'Itaú' }, { name: 'C6 Bank' }, { name: 'Alimentação' }]
+    expect(encontrarPorNomeAproximado(itens, 'itau')?.name).toBe('Itaú')
+    expect(encontrarPorNomeAproximado(itens, 'c6')?.name).toBe('C6 Bank')
+    expect(encontrarPorNomeAproximado(itens, 'alimentacao')?.name).toBe('Alimentação')
+    expect(encontrarPorNomeAproximado(itens, 'bradesco')).toBeNull()
+  })
+})

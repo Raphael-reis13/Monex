@@ -3,11 +3,14 @@
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
+import { isDemoMode } from '@/lib/demo-store'
 import { DbProfile, PreferredCurrency } from '@/lib/monex-helpers'
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -16,8 +19,10 @@ import {
   RotateCcw,
   Save,
   Search,
+  Send,
   ShieldAlert,
   Trash2,
+  Unlink,
   User,
   X,
 } from 'lucide-react'
@@ -64,6 +69,15 @@ function formatarCepInput(valor: string): string {
   return `${digitos.slice(0, 5)}-${digitos.slice(5)}`
 }
 
+function gerarCodigoVinculoTelegram(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  let sufixo = ''
+  for (let i = 0; i < 6; i++) {
+    sufixo += chars[Math.floor(Math.random() * chars.length)]
+  }
+  return `MONEX-${sufixo}`
+}
+
 export default function ModalPerfil({
   open,
   userId,
@@ -89,6 +103,14 @@ export default function ModalPerfil({
   const [stateUf, setStateUf] = useState('')
   const [preferredCurrency, setPreferredCurrency] = useState<PreferredCurrency>('BRL')
   const [salvandoDados, setSalvandoDados] = useState(false)
+
+  // Automação Telegram (vínculo verificado)
+  const [tgChatId, setTgChatId] = useState<string | null>(null)
+  const [tgUsername, setTgUsername] = useState<string | null>(null)
+  const [tgVerifiedAt, setTgVerifiedAt] = useState<string | null>(null)
+  const [tgLinkCode, setTgLinkCode] = useState<string | null>(null)
+  const [tgProcessando, setTgProcessando] = useState(false)
+  const [tgCopiado, setTgCopiado] = useState(false)
 
   // Alteração de senha
   const [novaSenha, setNovaSenha] = useState('')
@@ -152,6 +174,14 @@ export default function ModalPerfil({
         setCity(perfil?.city ?? '')
         setStateUf(perfil?.state ?? '')
         setPreferredCurrency(perfil?.preferred_currency ?? 'BRL')
+        setTgChatId(perfil?.telegram_chat_id ?? null)
+        setTgUsername(perfil?.telegram_username ?? null)
+        setTgVerifiedAt(perfil?.telegram_verified_at ?? null)
+        const expira = perfil?.telegram_link_expires_at
+          ? new Date(perfil.telegram_link_expires_at).getTime()
+          : 0
+        setTgLinkCode(perfil?.telegram_link_code && expira > Date.now() ? perfil.telegram_link_code : null)
+        setTgCopiado(false)
       } finally {
         if (ativo) setCarregandoDados(false)
       }
@@ -227,6 +257,90 @@ export default function ModalPerfil({
     if (formatado.replace(/\D/g, '').length === 8) {
       void buscarCep(formatado)
     }
+  }
+
+  const handleGerarCodigoTelegram = async () => {
+    if (!supabase || !userId) return
+    if (isDemoMode()) {
+      setErro('O vínculo com Telegram só funciona em uma conta real (não no modo demonstração).')
+      return
+    }
+    setErro(null)
+    setSucesso(null)
+    setTgProcessando(true)
+    const novoCodigo = gerarCodigoVinculoTelegram()
+    const expiraIso = new Date(Date.now() + 15 * 60 * 1000).toISOString()
+
+    try {
+      const { error } = await supabase.from('profiles').upsert(
+        {
+          id: userId,
+          telegram_link_code: novoCodigo,
+          telegram_link_expires_at: expiraIso,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+
+      if (error) {
+        const msg = error.message.toLowerCase()
+        if (msg.includes('telegram_link_code')) {
+          setErro(
+            'As colunas de Telegram ainda não foram criadas no Supabase. Rode o SQL de atualização do Telegram no SQL Editor primeiro.'
+          )
+        } else {
+          setErro(`Erro ao gerar código de vínculo: ${error.message}`)
+        }
+        return
+      }
+
+      setTgLinkCode(novoCodigo)
+      setTgCopiado(false)
+      setSucesso('Código gerado! Envie ele para o seu bot do Monex no Telegram em até 15 minutos.')
+    } finally {
+      setTgProcessando(false)
+    }
+  }
+
+  const handleDesvincularTelegram = async () => {
+    if (!supabase || !userId) return
+    setErro(null)
+    setSucesso(null)
+    setTgProcessando(true)
+    try {
+      const { error } = await supabase
+        .from('profiles')
+        .update({
+          telegram_chat_id: null,
+          telegram_username: null,
+          telegram_verified_at: null,
+          telegram_link_code: null,
+          telegram_link_expires_at: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', userId)
+
+      if (error) {
+        setErro(`Erro ao desvincular Telegram: ${error.message}`)
+        return
+      }
+      setTgChatId(null)
+      setTgUsername(null)
+      setTgVerifiedAt(null)
+      setTgLinkCode(null)
+      setSucesso('Telegram desvinculado com sucesso.')
+    } finally {
+      setTgProcessando(false)
+    }
+  }
+
+  const handleCopiarCodigoTg = async () => {
+    if (!tgLinkCode) return
+    try {
+      await navigator.clipboard.writeText(tgLinkCode)
+      setTgCopiado(true)
+      window.setTimeout(() => setTgCopiado(false), 2000)
+    } catch {}
   }
 
   if (!open) return null
@@ -656,6 +770,96 @@ export default function ModalPerfil({
                           </option>
                         ))}
                       </select>
+                    </div>
+
+                    {/* Automação Telegram */}
+                    <div className="sm:col-span-2 bg-[#0b0f19] border border-sky-500/25 rounded-2xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Send className="w-4 h-4 text-sky-400 shrink-0" />
+                          <div>
+                            <h4 className="text-xs font-semibold text-white">
+                              Automação Telegram (Bot IA)
+                            </h4>
+                            <p className="text-[11px] text-gray-400">
+                              Lance gastos em texto direto pelo Telegram com Gemini.
+                            </p>
+                          </div>
+                        </div>
+
+                        {tgVerifiedAt && tgChatId ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                            Vinculado
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-gray-800 text-gray-400 border border-gray-700 shrink-0">
+                            Não vinculado
+                          </span>
+                        )}
+                      </div>
+
+                      {tgVerifiedAt && tgChatId ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="text-[11px] text-gray-300">
+                            Conta vinculada:{' '}
+                            <strong className="text-sky-300">
+                              {tgUsername || `Chat ${tgChatId}`}
+                            </strong>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={tgProcessando}
+                            onClick={handleDesvincularTelegram}
+                            className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/25 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <Unlink className="w-3 h-3" />
+                            Desvincular
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-2 pt-1">
+                          {tgLinkCode && (
+                            <div className="flex items-center justify-between gap-2 bg-[#111827] border border-sky-500/30 rounded-xl px-3 py-2">
+                              <div>
+                                <span className="block text-[10px] text-gray-400">
+                                  Envie este código no seu bot do Telegram (válido por 15 min):
+                                </span>
+                                <span className="text-sm font-mono font-bold text-sky-300 tracking-wider">
+                                  {tgLinkCode}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={handleCopiarCodigoTg}
+                                className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 flex items-center gap-1 cursor-pointer shrink-0"
+                              >
+                                {tgCopiado ? (
+                                  <>
+                                    <Check className="w-3 h-3" /> Copiado
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" /> Copiar
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={tgProcessando}
+                            onClick={handleGerarCodigoTelegram}
+                            className="px-3 py-1.5 rounded-xl text-[11px] font-medium bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {tgProcessando
+                              ? 'Gerando código...'
+                              : tgLinkCode
+                                ? 'Gerar novo código'
+                                : 'Gerar código de vínculo'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
 

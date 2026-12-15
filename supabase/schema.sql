@@ -241,9 +241,18 @@ create table if not exists public.profiles (
   city text,
   state text,
   preferred_currency text not null default 'BRL' check (preferred_currency in ('BRL', 'USD', 'EUR', 'GBP')),
+  telegram_chat_id text,
+  telegram_username text,
+  telegram_verified_at timestamptz,
+  telegram_link_code text,
+  telegram_link_expires_at timestamptz,
   updated_at timestamptz not null default now(),
   created_at timestamptz not null default now()
 );
+
+create unique index if not exists idx_profiles_telegram_chat_unique
+  on public.profiles(telegram_chat_id)
+  where telegram_chat_id is not null;
 
 -- =============================================================================
 -- ROW LEVEL SECURITY (RLS) — CADA USUÁRIO SÓ VÊ E EDITA OS PRÓPRIOS DADOS
