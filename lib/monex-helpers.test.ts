@@ -13,10 +13,12 @@ import {
   calcularSaldoRealConta,
   calcularSaldoReserva,
   formatarDataCurtaBR,
+  formatarMoedaBR,
   getDatasFatura,
   getUltimoDiaMesISO,
   isResgateCoberturaFatura,
   montarDataDiaNoMes,
+  normalizarMoeda,
   parseValorBR,
 } from './monex-helpers'
 
@@ -605,5 +607,43 @@ describe('Monex — Reservas & Fórmula do Orçamento Mensal', () => {
     expect(parseValorBR('4,90')).toBe(4.9)
     expect(parseValorBR('0')).toBe(0)
     expect(formatarDataCurtaBR('2026-12-02')).toBe('02/12')
+  })
+
+  it('elimina ruído de ponto flutuante e nunca retorna -0 ou "-R$ 0,00" quando a conta zera', () => {
+    const conta = criarConta({ id: 'acc-santander', initial_balance: 0 })
+    const txs = [
+      criarTx({
+        id: 'tx-r1',
+        kind: 'receita',
+        amount: 33.33,
+        status: 'recebido',
+        account_id: 'acc-santander',
+      }),
+      criarTx({
+        id: 'tx-r2',
+        kind: 'receita',
+        amount: 66.67,
+        status: 'recebido',
+        account_id: 'acc-santander',
+      }),
+      criarTx({
+        id: 'tx-p1',
+        kind: 'pagamento_fatura',
+        amount: 100,
+        status: 'pago',
+        account_id: 'acc-santander',
+      }),
+    ]
+
+    const saldo = calcularSaldoRealConta(conta, txs)
+    expect(saldo).toBe(0)
+    expect(Object.is(saldo, -0)).toBe(false)
+    expect(saldo < 0).toBe(false)
+
+    // Mesmo recebendo -0 ou -1e-14 direto, normalizarMoeda e formatarMoedaBR retornam zero positivo
+    expect(Object.is(normalizarMoeda(-0), 0)).toBe(true)
+    expect(Object.is(normalizarMoeda(-1.4210854715202004e-14), 0)).toBe(true)
+    expect(formatarMoedaBR(-1.4210854715202004e-14)).not.toContain('-')
+    expect(formatarMoedaBR(-0)).not.toContain('-')
   })
 })

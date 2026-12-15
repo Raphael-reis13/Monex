@@ -11,8 +11,11 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
+  MapPin,
   RotateCcw,
   Save,
+  Search,
   ShieldAlert,
   Trash2,
   User,
@@ -55,6 +58,12 @@ function extrairIniciais(nome: string, email: string): string {
   return (email.trim()[0] || 'U').toUpperCase()
 }
 
+function formatarCepInput(valor: string): string {
+  const digitos = valor.replace(/\D/g, '').slice(0, 8)
+  if (digitos.length <= 5) return digitos
+  return `${digitos.slice(0, 5)}-${digitos.slice(5)}`
+}
+
 export default function ModalPerfil({
   open,
   userId,
@@ -72,6 +81,9 @@ export default function ModalPerfil({
   const [fullName, setFullName] = useState(initialFullName)
   const [phone, setPhone] = useState('')
   const [birthDate, setBirthDate] = useState('')
+  const [cep, setCep] = useState('')
+  const [buscandoCep, setBuscandoCep] = useState(false)
+  const [cepStatus, setCepStatus] = useState<{ tipo: 'ok' | 'erro'; texto: string } | null>(null)
   const [address, setAddress] = useState('')
   const [city, setCity] = useState('')
   const [stateUf, setStateUf] = useState('')
@@ -101,18 +113,21 @@ export default function ModalPerfil({
     if (!open || !userId || !supabase) return
 
     let ativo = true
-    setErro(null)
-    setSucesso(null)
-    setAba('dados')
-    setConfirmarResetAberto(false)
-    setTextoReset('')
-    setConfirmarExclusaoAberto(false)
-    setTextoExclusao('')
-    setNovaSenha('')
-    setConfirmarNovaSenha('')
-    setCarregandoDados(true)
 
     const carregarPerfil = async () => {
+      setErro(null)
+      setSucesso(null)
+      setAba('dados')
+      setConfirmarResetAberto(false)
+      setTextoReset('')
+      setConfirmarExclusaoAberto(false)
+      setTextoExclusao('')
+      setNovaSenha('')
+      setConfirmarNovaSenha('')
+      setCep('')
+      setCepStatus(null)
+      setCarregandoDados(true)
+
       try {
         const { data, error } = await supabase!
           .from('profiles')
@@ -142,12 +157,77 @@ export default function ModalPerfil({
       }
     }
 
-    void carregarPerfil()
+    const timer = window.setTimeout(() => {
+      void carregarPerfil()
+    }, 0)
 
     return () => {
       ativo = false
+      window.clearTimeout(timer)
     }
   }, [open, userId, initialFullName])
+
+  const buscarCep = async (cepBruto: string) => {
+    const digitos = cepBruto.replace(/\D/g, '')
+    if (digitos.length !== 8) {
+      setCepStatus({ tipo: 'erro', texto: 'Informe um CEP válido com 8 dígitos.' })
+      return
+    }
+
+    setBuscandoCep(true)
+    setCepStatus(null)
+    try {
+      const resp = await fetch(`https://viacep.com.br/ws/${digitos}/json/`)
+      if (!resp.ok) {
+        setCepStatus({ tipo: 'erro', texto: 'Não foi possível consultar o ViaCEP agora.' })
+        return
+      }
+      const data = (await resp.json()) as {
+        erro?: boolean
+        logradouro?: string
+        bairro?: string
+        localidade?: string
+        uf?: string
+      }
+
+      if (data.erro) {
+        setCepStatus({ tipo: 'erro', texto: 'CEP não encontrado.' })
+        return
+      }
+
+      const logradouroBairro = [data.logradouro, data.bairro].filter(Boolean).join(' - ')
+      if (logradouroBairro) {
+        setAddress(logradouroBairro)
+      }
+      if (data.localidade) {
+        setCity(data.localidade)
+      }
+      if (data.uf && UFS_BRASIL.includes(data.uf.toUpperCase())) {
+        setStateUf(data.uf.toUpperCase())
+      }
+
+      setCepStatus({
+        tipo: 'ok',
+        texto: 'Endereço preenchido via ViaCEP — adicione o número se desejar.',
+      })
+    } catch {
+      setCepStatus({
+        tipo: 'erro',
+        texto: 'Erro de conexão ao buscar CEP. Você pode preencher manualmente.',
+      })
+    } finally {
+      setBuscandoCep(false)
+    }
+  }
+
+  const handleCepChange = (valor: string) => {
+    const formatado = formatarCepInput(valor)
+    setCep(formatado)
+    setCepStatus(null)
+    if (formatado.replace(/\D/g, '').length === 8) {
+      void buscarCep(formatado)
+    }
+  }
 
   if (!open) return null
 
@@ -468,6 +548,53 @@ export default function ModalPerfil({
                         onChange={(e) => setBirthDate(e.target.value)}
                         className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
                       />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-medium text-gray-300 mb-1 uppercase tracking-wider">
+                        CEP (preenchimento automático)
+                      </label>
+                      <div className="flex gap-2">
+                        <div className="relative flex-1">
+                          <MapPin className="w-3.5 h-3.5 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={9}
+                            value={cep}
+                            onChange={(e) => handleCepChange(e.target.value)}
+                            placeholder="00000-000 (opcional)"
+                            className="w-full bg-[#1f2937] border border-gray-700 rounded-xl pl-8 pr-3.5 py-2.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={buscandoCep || cep.replace(/\D/g, '').length !== 8}
+                          onClick={() => void buscarCep(cep)}
+                          className="px-3.5 py-2 rounded-xl text-xs font-medium bg-gray-800 hover:bg-gray-700 disabled:opacity-50 text-blue-400 border border-gray-700 flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                        >
+                          {buscandoCep ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              Buscando...
+                            </>
+                          ) : (
+                            <>
+                              <Search className="w-3.5 h-3.5" />
+                              Buscar
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {cepStatus && (
+                        <p
+                          className={`text-[11px] mt-1 ${
+                            cepStatus.tipo === 'ok' ? 'text-emerald-400' : 'text-amber-400'
+                          }`}
+                        >
+                          {cepStatus.texto}
+                        </p>
+                      )}
                     </div>
 
                     <div className="sm:col-span-2">

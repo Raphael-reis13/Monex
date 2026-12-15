@@ -22,6 +22,7 @@ import {
   getImpactoTransacaoNaConta,
   getUltimoDiaMesISO,
   isStatusEfetivado,
+  normalizarMoeda,
   parseValorBR,
 } from '@/lib/monex-helpers'
 import {
@@ -171,10 +172,13 @@ export default function ContasPage() {
   const editTipoRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    const agora = new Date()
-    setHojeIso(getHojeISO())
-    setMesProjetado(agora.getMonth())
-    setAnoProjetado(agora.getFullYear())
+    const timer = window.setTimeout(() => {
+      const agora = new Date()
+      setHojeIso(getHojeISO())
+      setMesProjetado(agora.getMonth())
+      setAnoProjetado(agora.getFullYear())
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [])
 
   useEffect(() => {
@@ -256,7 +260,10 @@ export default function ContasPage() {
   }, [])
 
   useEffect(() => {
-    carregarDados()
+    const timer = window.setTimeout(() => {
+      void carregarDados()
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [carregarDados])
 
   useEffect(() => {
@@ -299,10 +306,12 @@ export default function ContasPage() {
 
   // Saldo Real: mostra a conta selecionada (quando clicada) OU a soma das contas em include_in_total
   const saldoTotalReal = useMemo(() => {
-    if (contaSelecionadaObj) return contaSelecionadaObj.saldoReal
-    return contasComSaldo
-      .filter((c) => c.include_in_total)
-      .reduce((acc, c) => acc + c.saldoReal, 0)
+    if (contaSelecionadaObj) return normalizarMoeda(contaSelecionadaObj.saldoReal)
+    return normalizarMoeda(
+      contasComSaldo
+        .filter((c) => c.include_in_total)
+        .reduce((acc, c) => acc + c.saldoReal, 0)
+    )
   }, [contasComSaldo, contaSelecionadaObj])
 
   /**
@@ -426,7 +435,7 @@ export default function ContasPage() {
       projetado -= restanteSuaParte
     })
 
-    return projetado
+    return normalizarMoeda(projetado)
   }, [
     anoProjetado,
     mesProjetado,
@@ -835,7 +844,11 @@ export default function ContasPage() {
               </div>
               <h3
                 className={`text-lg font-bold mt-1 tabular-nums ${
-                  saldoTotalReal < 0 ? 'text-red-400' : 'text-emerald-400'
+                  saldoTotalReal < 0
+                    ? 'text-red-400'
+                    : saldoTotalReal === 0
+                      ? 'text-white'
+                      : 'text-emerald-400'
                 }`}
               >
                 {formatarMoedaBR(saldoTotalReal)}

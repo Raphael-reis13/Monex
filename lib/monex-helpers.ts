@@ -202,15 +202,26 @@ export function getImpactoTransacaoNaConta(tx: DbTransaction, accountId: string)
   }
 }
 
+/**
+ * Arredonda valores monetários para 2 casas decimais e elimina ruído de ponto
+ * flutuante IEEE 754 (ex.: -0 ou -1.42e-14 que fariam exibir "-R$ 0,00" em vermelho).
+ */
+export function normalizarMoeda(valor: number): number {
+  if (!Number.isFinite(valor)) return 0
+  const arredondado = Number(valor.toFixed(2))
+  return Object.is(arredondado, -0) || Math.abs(arredondado) < 0.005 ? 0 : arredondado
+}
+
 export function calcularSaldoRealConta(
   account: DbAccount,
   transactions: DbTransaction[]
 ): number {
   const base = Number(account.initial_balance) || 0
-  return transactions.reduce((acc, tx) => {
+  const bruto = transactions.reduce((acc, tx) => {
     if (!isStatusEfetivado(tx.status)) return acc
     return acc + getImpactoTransacaoNaConta(tx, account.id)
   }, base)
+  return normalizarMoeda(bruto)
 }
 
 export function calcularSaldoProjetadoConta(
@@ -218,9 +229,10 @@ export function calcularSaldoProjetadoConta(
   transactions: DbTransaction[]
 ): number {
   const base = Number(account.initial_balance) || 0
-  return transactions.reduce((acc, tx) => {
+  const bruto = transactions.reduce((acc, tx) => {
     return acc + getImpactoTransacaoNaConta(tx, account.id)
   }, base)
+  return normalizarMoeda(bruto)
 }
 
 /**
@@ -250,14 +262,16 @@ export function calcularSaldoReserva(
   reserveId: string,
   transactions: DbTransaction[]
 ): number {
-  return transactions.reduce((acc, tx) => {
+  const bruto = transactions.reduce((acc, tx) => {
     if (!isStatusEfetivado(tx.status)) return acc
     return acc + getImpactoTransacaoNaReserva(tx, reserveId)
   }, 0)
+  return normalizarMoeda(bruto)
 }
 
 export function formatarMoedaBR(valor: number): string {
-  return valor.toLocaleString('pt-BR', {
+  const limpo = normalizarMoeda(valor)
+  return limpo.toLocaleString('pt-BR', {
     style: 'currency',
     currency: 'BRL',
   })
