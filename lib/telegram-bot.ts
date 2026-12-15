@@ -3,23 +3,31 @@ import crypto from 'crypto'
 export type BotIntentAction =
   | 'create_transaction'
   | 'balance_summary'
+  | 'reserves_summary'
   | 'undo_last'
   | 'help'
   | 'clarify'
 
 export interface ParsedBotIntent {
   action: BotIntentAction
-  kind?: 'despesa' | 'receita' | 'transferencia'
+  kind?: 'despesa' | 'receita' | 'transferencia' | 'aporte_reserva' | 'resgate_reserva'
   payment_method?: 'credito' | 'debito' | 'pix' | 'boleto' | 'dinheiro' | 'transferencia'
   amount?: number
   description?: string
   date?: string // YYYY-MM-DD
   account_name?: string | null
   destination_account_name?: string | null
+  reserve_name?: string | null
   card_name?: string | null
   category_name?: string | null
   installments?: number
   already_paid?: boolean
+  // Opcionais para compras no cartão de crédito (divisão com terceiro e/ou abatimento por provisão)
+  third_party_amount?: number | null
+  third_party_name?: string | null
+  provision_amount?: number | null
+  provision_source_type?: 'reserva' | 'conta' | null
+  provision_source_name?: string | null
   reply_message?: string
 }
 
@@ -27,6 +35,7 @@ export interface GeminiContextoUsuario {
   hojeIso: string
   contas: { id: string; name: string; account_type: string }[]
   cartoes: { id: string; name: string }[]
+  reservas: { id: string; name: string }[]
   categorias: { id: string; name: string; section: 'receita' | 'despesa'; parent_name?: string | null }[]
 }
 
@@ -89,6 +98,8 @@ export function normalizarTextoBusca(texto: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
     .trim()
 }
 
@@ -271,6 +282,7 @@ export async function interpretarMensagemComGemini(
 
   const listaContas = ctx.contas.map((c) => `${c.name} (${c.account_type})`).join(', ') || 'nenhuma'
   const listaCartoes = ctx.cartoes.map((c) => c.name).join(', ') || 'nenhum'
+  const listaReservas = ctx.reservas.map((r) => r.name).join(', ') || 'nenhuma'
   const listaCatsDespesa =
     ctx.categorias
       .filter((c) => c.section === 'despesa')
@@ -292,31 +304,47 @@ Converta a mensagem do usuário em UM objeto JSON válido (sem markdown, sem com
 Data de hoje (horário de Brasília): ${ctx.hojeIso}
 Contas bancárias cadastradas do usuário: ${listaContas}
 Cartões de crédito cadastrados do usuário: ${listaCartoes}
+Reservas / Caixinhas cadastradas do usuário: ${listaReservas}
 Categorias de despesa do usuário: ${listaCatsDespesa}
 Categorias de receita do usuário: ${listaCatsReceita}
 
 Regras obrigatórias:
 1. Retorne EXATAMENTE um JSON com os campos:
-   - "action": "create_transaction" | "balance_summary" | "undo_last" | "help" | "clarify"
+   - "action": "create_transaction" | "balance_summary" | "reserves_summary" | "undo_last" | "help" | "clarify"
    - Se action === "create_transaction":
-     - "kind": "despesa" | "receita" | "transferencia"
+     - "kind": "despesa" | "receita" | "transferencia" | "aporte_reserva" | "resgate_reserva"
      - "payment_method": "credito" | "debito" | "pix" | "boleto" | "dinheiro" | "transferencia"
      - "amount": número decimal positivo (ex: 35.9)
-     - "description": string curta e limpa (ex: "Uber", "Supermercado", "Lava Jato", "Freela")
+     - "description": string curta e limpa (ex: "Uber", "Supermercado", "Lava Jato", "Resgate Manutenção C.", "Aporte Gasolina")
      - "date": "YYYY-MM-DD" (use "${ctx.hojeIso}" se não informada; calcule "ontem", "sexta-feira" ou "dia 10" corretamente)
      - "account_name": nome exato da conta da lista acima ou null
      - "destination_account_name": nome da conta destino (somente se kind === "transferencia") ou null
+     - "reserve_name": nome exato da reserva/caixinha da lista acima (somente se kind === "aporte_reserva" ou "resgate_reserva") ou null
      - "card_name": nome exato do cartão da lista acima (somente se payment_method === "credito") ou null
      - "category_name": nome exato da categoria mais adequada (use apenas o nome final da sublinha/categoria, sem "Pai > ") ou null
      - "installments": inteiro >= 1 (ex: "em 3x" -> 3; padrão 1)
-     - "already_paid": boolean (true para gastos/receitas já realizados hoje/passado; false se disser "a vencer", "pendente", "a receber", "vou pagar", ou data futura)
+     - "already_paid": boolean (true para gastos/receitas/aportes/resgates já realizados hoje/passado; false se disser "a vencer", "pendente", "a receber", "vou pagar", "previsto", ou data futura)
+     - Somente para compras no cartão de crédito (kind === "despesa" && payment_method === "credito"):
+       - "third_party_amount": número positivo se for compra de terceiro ou dividida com alguém (ex: "metade é da minha namorada" em compra de 200 -> 100; "compra toda pra minha mãe" -> valor total), ou 0
+       - "third_party_name": nome de quem vai pagar a parte de terceiro (ex: "Namorada", "Mãe", "Vitor") ou null
+       - "provision_amount": número positivo se o usuário pedir para abater/cobrir a compra com alguma reserva/caixinha ou conta separada (ex: "abatendo da reserva Gasolina" -> valor total restante, ou valor parcial se informar), ou 0
+       - "provision_source_type": "reserva" | "conta" | null
+       - "provision_source_name": nome exato da reserva ou conta usada para abater, ou null
    - Se faltar o valor ou a mensagem estiver ambígua demais para lançar, use action = "clarify" e escreva uma "reply_message" curta e amigável em português pedindo o detalhe que faltou.
    - Se o usuário perguntar o saldo das contas, use action = "balance_summary".
+   - Se o usuário perguntar o saldo das reservas/caixinhas, use action = "reserves_summary".
    - Se pedir para desfazer/apagar o último lançamento, use action = "undo_last".
    - Se pedir ajuda/exemplos, use action = "help".
-2. Quando o usuário mencionar um cartão cadastrado (ex: "no crédito C6" ou "no cartão Nubank" ou "3x no C6"), defina kind = "despesa", payment_method = "credito" e card_name igual ao nome do cartão.
-3. Quando mencionar "pix", "débito", "dinheiro" ou "boleto", preencha payment_method e account_name correspondentes.
-4. Para parcelamento no crédito ("300 em 3x"), "amount" deve ser o valor TOTAL da compra (300) e "installments" = 3.
+2. RESERVAS / CAIXINHAS:
+   - Se o usuário disser "resgatei / tirei / saquei X da reserva/caixinha Y para a conta Z" -> kind = "resgate_reserva", reserve_name = Y, account_name = Z, payment_method = "transferencia".
+   - Se o usuário disser "guardei / aportei / coloquei X na reserva/caixinha Y saindo da conta Z" -> kind = "aporte_reserva", reserve_name = Y, account_name = Z, payment_method = "transferencia".
+   - Nunca confunda aporte/resgate de reserva com "transferencia" entre contas!
+3. CARTÃO DE CRÉDITO:
+   - Quando o usuário mencionar um cartão cadastrado (ex: "no crédito C6", "no cartão Nubank", "3x no C6"), defina kind = "despesa", payment_method = "credito" e card_name igual ao nome do cartão.
+   - Para parcelamento ("300 em 3x"), "amount" é o valor TOTAL (300) e "installments" = 3. Se também tiver terceiro ou provisão total/parcial, informe o valor TOTAL da parte de terceiro/provisão (o sistema divide pelas parcelas).
+   - Se o usuário disser "abatendo da reserva X" (sem especificar valor parcial), defina provision_amount = amount - (third_party_amount || 0), provision_source_type = "reserva" e provision_source_name = nome exato da reserva.
+   - Se disser "abatendo da conta X", defina provision_source_type = "conta" e provision_source_name = nome exato da conta.
+4. Quando mencionar "pix", "débito", "dinheiro" ou "boleto", preencha payment_method e account_name correspondentes.
 
 ${entradaUsuario}`
 

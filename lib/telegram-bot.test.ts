@@ -26,11 +26,17 @@ describe('Monex — Telegram Bot Helpers (Segurança, HTML e Vínculo)', () => {
     expect(extrairCodigoVinculo('Gastei 50 no mercado')).toBeNull()
   })
 
-  it('encontra contas/cartões/categorias ignorando acentos e maiúsculas', () => {
-    const itens = [{ name: 'Itaú' }, { name: 'C6 Bank' }, { name: 'Alimentação' }]
+  it('encontra contas/cartões/reservas ignorando acentos, pontuação e maiúsculas', () => {
+    const itens = [
+      { name: 'Itaú' },
+      { name: 'C6 Bank' },
+      { name: 'Alimentação' },
+      { name: 'Manutenção Carro' },
+    ]
     expect(encontrarPorNomeAproximado(itens, 'itau')?.name).toBe('Itaú')
     expect(encontrarPorNomeAproximado(itens, 'c6')?.name).toBe('C6 Bank')
     expect(encontrarPorNomeAproximado(itens, 'alimentacao')?.name).toBe('Alimentação')
+    expect(encontrarPorNomeAproximado(itens, 'manutenção C.')?.name).toBe('Manutenção Carro')
     expect(encontrarPorNomeAproximado(itens, 'bradesco')).toBeNull()
   })
 

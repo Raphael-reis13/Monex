@@ -6,11 +6,13 @@ import {
   DbAccount,
   DbBudgetCategory,
   DbCreditCard,
+  DbReserve,
   DbTransaction,
   adicionarMeses,
   calcularLimiteDisponivelCartao,
   calcularPeriodoFatura,
   calcularSaldoRealConta,
+  calcularSaldoReserva,
   formatarDataCurtaBR,
   formatarMoedaBR,
   getDatasFatura,
@@ -32,16 +34,21 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 
 const MENSAGEM_AJUDA = `👋 <b>Monex no Telegram</b>
 
-Mande gastos, receitas ou transferências em <b>texto ou áudio</b>:
+Mande gastos, receitas, transferências ou reservas em <b>texto ou áudio</b>:
 • <i>"Gastei 35,90 no Uber no crédito C6"</i>
 • <i>"Comprei fone de 300 em 3x no C6"</i>
+• <i>"Gastei 100 de gasolina no crédito C6 abatendo da reserva Gasolina"</i>
+• <i>"Gastei 200 no C6, metade é da minha namorada"</i>
 • <i>"Paguei 120 de supermercado no Pix Nubank"</i>
-• <i>"Recebi 500 de freela no C6"</i>
+• <i>"Resgatei 65 da reserva Manutenção para o Santander"</i>
+• <i>"Guardei 300 na reserva Emergência saindo do C6"</i>
 • <i>"Transferi 200 do Nubank para o C6"</i>
 
 <b>Comandos rápidos:</b>
-• /saldo — mostra o saldo real das suas contas
-• /desfazer — apaga o último lançamento feito por aqui
+• /saldo — saldo real das suas contas
+• /reservas — saldo atual das suas reservas/caixinhas
+• /ultimos — lista os últimos 5 lançamentos feitos por aqui
+• /desfazer — apaga o último lançamento feito por aqui (pode repetir para ir apagando os anteriores)
 • /ajuda — exibe este guia novamente`
 
 interface TelegramUpdate {
@@ -136,6 +143,81 @@ async function montarResumoSaldos(admin: SupabaseClient, userId: string): Promis
   )}`
 }
 
+async function montarResumoReservas(admin: SupabaseClient, userId: string): Promise<string> {
+  const [resRes, resTx] = await Promise.all([
+    admin
+      .from('reserves')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('is_archived', false)
+      .order('created_at', { ascending: true }),
+    fetchAllTransactions(admin, {
+      inFilter: { column: 'user_id', values: [userId] },
+    }),
+  ])
+
+  const reservas = (resRes.data as DbReserve[]) ?? []
+  const txs = (resTx.data as DbTransaction[]) ?? []
+
+  if (reservas.length === 0) {
+    return 'Você ainda não tem reservas/caixinhas cadastradas no Monex.'
+  }
+
+  let total = 0
+  const linhas = reservas.map((r) => {
+    const saldo = calcularSaldoReserva(r.id, txs)
+    total += saldo
+    const metaStr = r.target_amount ? ` <i>(meta ${formatarMoedaBR(Number(r.target_amount))})</i>` : ''
+    return `• <b>${escaparHtmlTelegram(r.name)}</b>: ${formatarMoedaBR(saldo)}${metaStr}`
+  })
+
+  return `🐷 <b>Saldo atual das reservas</b>\n\n${linhas.join(
+    '\n'
+  )}\n\n<b>Total reservado:</b> ${formatarMoedaBR(normalizarMoeda(total))}`
+}
+
+async function listarUltimosLancamentosTelegram(
+  admin: SupabaseClient,
+  userId: string
+): Promise<string> {
+  const { data, error } = await admin
+    .from('transactions')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('notes', 'via_telegram')
+    .order('created_at', { ascending: false })
+    .limit(15)
+
+  if (error || !data || data.length === 0) {
+    return 'Você ainda não fez nenhum lançamento pelo Telegram.'
+  }
+
+  const txs = data as DbTransaction[]
+  // Agrupa compras parceladas pelo installment_group_id para não repetir a mesma compra 3x
+  const vistosGrupo = new Set<string>()
+  const unicos: DbTransaction[] = []
+  for (const tx of txs) {
+    if (tx.installment_group_id) {
+      if (vistosGrupo.has(tx.installment_group_id)) continue
+      vistosGrupo.add(tx.installment_group_id)
+    }
+    unicos.push(tx)
+    if (unicos.length >= 5) break
+  }
+
+  const linhas = unicos.map((tx, idx) => {
+    const parc =
+      tx.installment_total && tx.installment_total > 1 ? ` (${tx.installment_total}x)` : ''
+    return `${idx + 1}. <b>${escaparHtmlTelegram(tx.description)}</b>${parc} — ${formatarMoedaBR(
+      Number(tx.amount)
+    )} <i>(${formatarDataCurtaBR(tx.date)})</i>`
+  })
+
+  return `🧾 <b>Últimos lançamentos via Telegram</b>\n\n${linhas.join(
+    '\n'
+  )}\n\n<i>Envie /desfazer para apagar o nº 1 da lista (você pode repetir /desfazer para ir apagando os anteriores em sequência).</i>`
+}
+
 async function desfazerUltimoLancamentoTelegram(
   admin: SupabaseClient,
   userId: string
@@ -155,6 +237,21 @@ async function desfazerUltimoLancamentoTelegram(
   const alvo = ultimas[0] as DbTransaction
 
   if (alvo.installment_group_id) {
+    const { data: parcelas } = await admin
+      .from('transactions')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('installment_group_id', alvo.installment_group_id)
+
+    const idsParcelas = ((parcelas ?? []) as { id: string }[]).map((p) => p.id)
+    if (idsParcelas.length > 0) {
+      await admin
+        .from('transactions')
+        .delete()
+        .eq('user_id', userId)
+        .in('related_transaction_id', idsParcelas)
+    }
+
     await admin
       .from('transactions')
       .delete()
@@ -163,6 +260,13 @@ async function desfazerUltimoLancamentoTelegram(
 
     return `↩️ Compra parcelada removida: <b>${escaparHtmlTelegram(alvo.description)}</b> (${alvo.installment_total}x).`
   }
+
+  // Remove também reembolsos/coberturas vinculados à compra, se houver
+  await admin
+    .from('transactions')
+    .delete()
+    .eq('user_id', userId)
+    .eq('related_transaction_id', alvo.id)
 
   await admin.from('transactions').delete().eq('user_id', userId).eq('id', alvo.id)
   return `↩️ Lançamento removido: <b>${escaparHtmlTelegram(alvo.description)}</b> (${formatarMoedaBR(
@@ -322,6 +426,18 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ ok: true })
       }
 
+      if (['reservas', 'reserva', 'caixinhas', 'caixinha', 'metas'].includes(textoNorm)) {
+        const resumo = await montarResumoReservas(admin, userId)
+        await enviarMensagemTelegram({ chatId, text: resumo })
+        return NextResponse.json({ ok: true })
+      }
+
+      if (['ultimos', 'ultimo', 'historico', 'recentes'].includes(textoNorm)) {
+        const lista = await listarUltimosLancamentosTelegram(admin, userId)
+        await enviarMensagemTelegram({ chatId, text: lista })
+        return NextResponse.json({ ok: true })
+      }
+
       if (['desfazer', 'cancelar ultimo', 'apagar ultimo'].includes(textoNorm)) {
         const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId)
         await enviarMensagemTelegram({ chatId, text: msgDesf })
@@ -342,8 +458,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 4. Carrega contexto real do usuário (contas, cartões, categorias) para o Gemini
-    const [resContas, resCartoes, resCats] = await Promise.all([
+    // 4. Carrega contexto real do usuário (contas, cartões, reservas, categorias) para o Gemini
+    const [resContas, resCartoes, resReservas, resCats] = await Promise.all([
       admin
         .from('accounts')
         .select('*')
@@ -357,6 +473,12 @@ export async function POST(request: NextRequest) {
         .eq('is_archived', false)
         .order('created_at', { ascending: true }),
       admin
+        .from('reserves')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('is_archived', false)
+        .order('created_at', { ascending: true }),
+      admin
         .from('budget_categories')
         .select('*')
         .eq('user_id', userId)
@@ -365,6 +487,7 @@ export async function POST(request: NextRequest) {
 
     const contas = (resContas.data as DbAccount[]) ?? []
     const cartoes = (resCartoes.data as DbCreditCard[]) ?? []
+    const reservas = (resReservas.data as DbReserve[]) ?? []
     const categorias = (resCats.data as DbBudgetCategory[]) ?? []
     const mapaCatsPorId: Record<string, string> = {}
     categorias.forEach((c) => {
@@ -379,6 +502,7 @@ export async function POST(request: NextRequest) {
         hojeIso,
         contas: contas.map((c) => ({ id: c.id, name: c.name, account_type: c.account_type })),
         cartoes: cartoes.map((c) => ({ id: c.id, name: c.name })),
+        reservas: reservas.map((r) => ({ id: r.id, name: r.name })),
         categorias: categorias
           .filter((c) => c.system_key !== 'cards_total')
           .map((c) => ({
@@ -398,6 +522,12 @@ export async function POST(request: NextRequest) {
 
     if (intent.action === 'balance_summary') {
       const resumo = await montarResumoSaldos(admin, userId)
+      await enviarMensagemTelegram({ chatId, text: resumo })
+      return NextResponse.json({ ok: true })
+    }
+
+    if (intent.action === 'reserves_summary') {
+      const resumo = await montarResumoReservas(admin, userId)
       await enviarMensagemTelegram({ chatId, text: resumo })
       return NextResponse.json({ ok: true })
     }
@@ -428,7 +558,7 @@ export async function POST(request: NextRequest) {
     const paymentMethod = intent.payment_method || (intent.card_name ? 'credito' : 'pix')
     const alreadyPaid = intent.already_paid ?? dataIso <= hojeIso
 
-    // 5A. Compra no Cartão de Crédito (à vista ou parcelada)
+    // 5A. Compra no Cartão de Crédito (à vista ou parcelada, com suporte a terceiro e provisão)
     if (kind === 'despesa' && paymentMethod === 'credito') {
       const cartao =
         encontrarPorNomeAproximado(cartoes, intent.card_name) ||
@@ -447,10 +577,71 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ ok: true })
       }
 
+      // Valida parte de terceiro (se informada)
+      const valorTerceiroTotal =
+        intent.third_party_amount && Number(intent.third_party_amount) > 0
+          ? Math.min(valorTotal, normalizarMoeda(Number(intent.third_party_amount)))
+          : 0
+      const nomeTerceiro =
+        valorTerceiroTotal > 0 ? (intent.third_party_name?.trim() || 'Terceiro') : null
+
+      // Valida provisão / abatimento (se informado)
+      const restanteAposTerceiro = Math.max(0, normalizarMoeda(valorTotal - valorTerceiroTotal))
+      let valorProvisaoTotal = 0
+      let provTipoFinal: 'reserva' | 'conta' | null = null
+      let provNomeFinal: string | null = null
+      let provReservaObj: DbReserve | null = null
+      let provContaObj: DbAccount | null = null
+
+      if (
+        restanteAposTerceiro > 0 &&
+        (Number(intent.provision_amount || 0) > 0 || intent.provision_source_name)
+      ) {
+        const brutoProv =
+          Number(intent.provision_amount || 0) > 0
+            ? Number(intent.provision_amount)
+            : restanteAposTerceiro
+        const provSolicitada = Math.min(restanteAposTerceiro, normalizarMoeda(brutoProv))
+
+        if (intent.provision_source_type === 'conta') {
+          provContaObj = encontrarPorNomeAproximado(contas, intent.provision_source_name)
+          if (!provContaObj) {
+            provReservaObj = encontrarPorNomeAproximado(reservas, intent.provision_source_name)
+          }
+        } else {
+          provReservaObj = encontrarPorNomeAproximado(reservas, intent.provision_source_name)
+          if (!provReservaObj) {
+            provContaObj = encontrarPorNomeAproximado(contas, intent.provision_source_name)
+          }
+        }
+
+        if (provReservaObj) {
+          valorProvisaoTotal = provSolicitada
+          provTipoFinal = 'reserva'
+          provNomeFinal = provReservaObj.name
+        } else if (provContaObj) {
+          valorProvisaoTotal = provSolicitada
+          provTipoFinal = 'conta'
+          provNomeFinal = provContaObj.name
+        } else {
+          const opRes = reservas.map((r) => escaparHtmlTelegram(r.name)).join(', ') || 'nenhuma'
+          const opAcc = contas.map((c) => escaparHtmlTelegram(c.name)).join(', ') || 'nenhuma'
+          await enviarMensagemTelegram({
+            chatId,
+            text: `🐷 Não encontrei a reserva ou conta <b>${escaparHtmlTelegram(
+              intent.provision_source_name || ''
+            )}</b> para abater.\n• Reservas: <b>${opRes}</b>\n• Contas: <b>${opAcc}</b>`,
+          })
+          return NextResponse.json({ ok: true })
+        }
+      }
+
       const numParcelas = Math.min(48, Math.max(1, Math.round(Number(intent.installments) || 1)))
       const periodoBase = calcularPeriodoFatura(dataIso, cartao.closing_day)
       const groupId = numParcelas > 1 ? crypto.randomUUID() : null
       const valorParcelaBase = normalizarMoeda(valorTotal / numParcelas)
+      const terceiroParcelaBase = normalizarMoeda(valorTerceiroTotal / numParcelas)
+      const provisaoParcelaBase = normalizarMoeda(valorProvisaoTotal / numParcelas)
       const diaCompra = Number(dataIso.split('-')[2]) || 1
 
       for (let i = 0; i < numParcelas; i++) {
@@ -466,30 +657,121 @@ export async function POST(request: NextRequest) {
           i === numParcelas - 1
             ? normalizarMoeda(valorTotal - valorParcelaBase * (numParcelas - 1))
             : valorParcelaBase
+        const terceiroParcela =
+          valorTerceiroTotal > 0
+            ? i === numParcelas - 1
+              ? normalizarMoeda(valorTerceiroTotal - terceiroParcelaBase * (numParcelas - 1))
+              : terceiroParcelaBase
+            : 0
+        const provisaoParcela =
+          valorProvisaoTotal > 0
+            ? i === numParcelas - 1
+              ? normalizarMoeda(valorProvisaoTotal - provisaoParcelaBase * (numParcelas - 1))
+              : provisaoParcelaBase
+            : 0
         const dataParcela =
           i === 0 ? dataIso : montarDataDiaNoMes(periodo.year, periodo.month, diaCompra)
 
-        const { error: errIns } = await admin.from('transactions').insert({
-          user_id: userId,
-          kind: 'despesa',
-          description: descricao,
-          amount: valorParcela,
-          date: dataParcela,
-          paid_date: null,
-          status: 'a_vencer',
-          payment_method: 'credito',
-          card_id: cartao.id,
-          invoice_id: invoiceId,
-          category_id: null,
-          installment_group_id: groupId,
-          installment_number: numParcelas > 1 ? i + 1 : null,
-          installment_total: numParcelas > 1 ? numParcelas : null,
-          third_party_amount: 0,
-          third_party_name: null,
-          show_in_planning: false,
-          notes: 'via_telegram',
-        })
+        const { data: txCriada, error: errIns } = await admin
+          .from('transactions')
+          .insert({
+            user_id: userId,
+            kind: 'despesa',
+            description: descricao,
+            amount: valorParcela,
+            date: dataParcela,
+            paid_date: null,
+            status: 'a_vencer',
+            payment_method: 'credito',
+            card_id: cartao.id,
+            invoice_id: invoiceId,
+            category_id: null,
+            installment_group_id: groupId,
+            installment_number: numParcelas > 1 ? i + 1 : null,
+            installment_total: numParcelas > 1 ? numParcelas : null,
+            third_party_amount: terceiroParcela,
+            third_party_name: nomeTerceiro,
+            provision_amount: provisaoParcela,
+            provision_source_type: provisaoParcela > 0 ? provTipoFinal : null,
+            provision_source_name: provisaoParcela > 0 ? provNomeFinal : null,
+            show_in_planning: false,
+            notes: 'via_telegram',
+          })
+          .select('id')
+          .single()
         if (errIns) throw errIns
+
+        const sufixoParc = numParcelas > 1 ? ` (${i + 1}/${numParcelas})` : ''
+        const datasFat = getDatasFatura(
+          periodo.year,
+          periodo.month,
+          cartao.closing_day,
+          cartao.due_day
+        )
+
+        if (terceiroParcela > 0 && txCriada?.id) {
+          await admin.from('transactions').insert({
+            user_id: userId,
+            kind: 'reembolso_terceiro',
+            description: `Reembolso ${nomeTerceiro || 'terceiro'} • ${descricao}${sufixoParc}`,
+            amount: terceiroParcela,
+            date: datasFat.vencimentoIso,
+            paid_date: null,
+            status: 'a_receber',
+            payment_method: 'pix',
+            account_id: cartao.linked_account_id,
+            card_id: cartao.id,
+            invoice_id: invoiceId,
+            third_party_name: nomeTerceiro || 'Terceiro',
+            related_transaction_id: txCriada.id,
+            show_in_planning: true,
+            notes: 'Reembolso de compra compartilhada no cartão (não conta como receita no Orçamento)',
+          })
+        }
+
+        if (provisaoParcela > 0 && txCriada?.id) {
+          if (provTipoFinal === 'reserva' && provReservaObj) {
+            await admin.from('transactions').insert({
+              user_id: userId,
+              kind: 'resgate_reserva',
+              description: `Cobertura ${cartao.name} (${provReservaObj.name}) • ${descricao}${sufixoParc}`,
+              amount: provisaoParcela,
+              date: datasFat.vencimentoIso,
+              paid_date: null,
+              status: 'a_receber',
+              payment_method: 'transferencia',
+              account_id: cartao.linked_account_id,
+              reserve_id: provReservaObj.id,
+              card_id: cartao.id,
+              invoice_id: invoiceId,
+              related_transaction_id: txCriada.id,
+              show_in_planning: true,
+              notes: 'cobertura_fatura',
+            })
+          } else if (
+            provTipoFinal === 'conta' &&
+            provContaObj &&
+            provContaObj.id !== cartao.linked_account_id
+          ) {
+            await admin.from('transactions').insert({
+              user_id: userId,
+              kind: 'transferencia',
+              description: `Transferência cobertura ${cartao.name} • ${descricao}${sufixoParc}`,
+              amount: provisaoParcela,
+              date: datasFat.vencimentoIso,
+              paid_date: null,
+              status: 'pendente',
+              payment_method: 'transferencia',
+              account_id: provContaObj.id,
+              destination_account_id: cartao.linked_account_id,
+              card_id: cartao.id,
+              invoice_id: invoiceId,
+              related_transaction_id: txCriada.id,
+              show_in_planning: true,
+              notes: 'cobertura_fatura',
+            })
+          }
+        }
       }
 
       const resTxs = await fetchAllTransactions(admin, {
@@ -506,6 +788,29 @@ export async function POST(request: NextRequest) {
           ? ` (${numParcelas}x de ${formatarMoedaBR(valorParcelaBase)})`
           : ' (à vista)'
 
+      const suaParteLiquida = Math.max(
+        0,
+        normalizarMoeda(valorTotal - valorTerceiroTotal - valorProvisaoTotal)
+      )
+      const extrasLinhas: string[] = []
+      if (valorTerceiroTotal > 0) {
+        extrasLinhas.push(
+          `• Terceiro (${escaparHtmlTelegram(nomeTerceiro || 'Terceiro')}): <b>${formatarMoedaBR(
+            valorTerceiroTotal
+          )}</b> <i>(A receber no Planejamento)</i>`
+        )
+      }
+      if (valorProvisaoTotal > 0 && provNomeFinal) {
+        extrasLinhas.push(
+          `• Abatido com ${provTipoFinal === 'reserva' ? 'reserva' : 'conta'} <b>${escaparHtmlTelegram(
+            provNomeFinal
+          )}</b>: <b>${formatarMoedaBR(valorProvisaoTotal)}</b>`
+        )
+      }
+      if (extrasLinhas.length > 0) {
+        extrasLinhas.push(`• Sua parte líquida: <b>${formatarMoedaBR(suaParteLiquida)}</b>`)
+      }
+
       await enviarMensagemTelegram({
         chatId,
         text: `✅ <b>Compra no crédito lançada!</b>\n\n• <b>${escaparHtmlTelegram(
@@ -514,10 +819,99 @@ export async function POST(request: NextRequest) {
           cartao.name
         )}</b> (Fatura ${String(periodoBase.month).padStart(2, '0')}/${
           periodoBase.year
-        })\n• Data: ${formatarDataCurtaBR(
-          dataIso
-        )}\n• Limite disponível: <b>${formatarMoedaBR(
+        })\n• Data: ${formatarDataCurtaBR(dataIso)}${
+          extrasLinhas.length > 0 ? `\n${extrasLinhas.join('\n')}` : ''
+        }\n• Limite disponível: <b>${formatarMoedaBR(
           limiteDisponivel
+        )}</b>\n\n<i>Errou algo? Envie /desfazer.</i>`,
+      })
+      return NextResponse.json({ ok: true })
+    }
+
+    // 5A-2. Aporte ou Resgate em Reserva / Caixinha
+    if (kind === 'aporte_reserva' || kind === 'resgate_reserva') {
+      const reserva =
+        encontrarPorNomeAproximado(reservas, intent.reserve_name) ||
+        (reservas.length === 1 ? reservas[0] : null)
+
+      if (!reserva) {
+        const opcoes = reservas.map((r) => escaparHtmlTelegram(r.name)).join(', ') || 'nenhuma cadastrada'
+        await enviarMensagemTelegram({
+          chatId,
+          text: `🐷 Qual reserva/caixinha você quer usar?\nSuas reservas ativas: <b>${opcoes}</b>.\nEx.: <i>"Resgatei ${valorTotal
+            .toFixed(2)
+            .replace('.', ',')} da reserva ${escaparHtmlTelegram(
+            reservas[0]?.name || 'Emergência'
+          )} para o Santander"</i>.`,
+        })
+        return NextResponse.json({ ok: true })
+      }
+
+      const conta =
+        encontrarPorNomeAproximado(contas, intent.account_name) ||
+        (reserva.linked_account_id
+          ? contas.find((c) => c.id === reserva.linked_account_id) ?? null
+          : null) ||
+        (contas.length === 1 ? contas[0] : null)
+
+      if (!conta) {
+        const opcoes = contas.map((c) => escaparHtmlTelegram(c.name)).join(', ')
+        await enviarMensagemTelegram({
+          chatId,
+          text: `🏦 Qual conta bancária participou dessa movimentação com a reserva <b>${escaparHtmlTelegram(
+            reserva.name
+          )}</b>?\nSuas contas: <b>${opcoes}</b>.`,
+        })
+        return NextResponse.json({ ok: true })
+      }
+
+      const ehResgate = kind === 'resgate_reserva'
+      const statusRes = alreadyPaid ? 'concluida' : ehResgate ? 'a_receber' : 'pendente'
+      const descFinal =
+        descricao && descricao !== 'Lançamento via Telegram'
+          ? descricao
+          : ehResgate
+            ? `Resgate ${reserva.name}`
+            : `Aporte ${reserva.name}`
+
+      const { error: errRes } = await admin.from('transactions').insert({
+        user_id: userId,
+        kind,
+        description: descFinal,
+        amount: valorTotal,
+        date: dataIso,
+        paid_date: alreadyPaid ? dataIso : null,
+        status: statusRes,
+        payment_method: 'transferencia',
+        account_id: conta.id,
+        reserve_id: reserva.id,
+        show_in_planning: !alreadyPaid,
+        notes: 'via_telegram',
+      })
+      if (errRes) throw errRes
+
+      const resTxPos = await fetchAllTransactions(admin, {
+        inFilter: { column: 'user_id', values: [userId] },
+      })
+      const txsAtual = (resTxPos.data as DbTransaction[]) ?? []
+      const novoSaldoReserva = calcularSaldoReserva(reserva.id, txsAtual)
+      const novoSaldoConta = calcularSaldoRealConta(conta, txsAtual)
+
+      const tituloRes = ehResgate ? 'Resgate de reserva registrado!' : 'Aporte em reserva registrado!'
+      const direcao = ehResgate
+        ? `<b>${escaparHtmlTelegram(reserva.name)}</b> → <b>${escaparHtmlTelegram(conta.name)}</b>`
+        : `<b>${escaparHtmlTelegram(conta.name)}</b> → <b>${escaparHtmlTelegram(reserva.name)}</b>`
+
+      await enviarMensagemTelegram({
+        chatId,
+        text: `✅ <b>${tituloRes}</b>\n\n🐷 <b>${formatarMoedaBR(
+          valorTotal
+        )}</b> (${direcao})\n• Data: ${formatarDataCurtaBR(dataIso)} (${
+          alreadyPaid ? 'Efetivado' : 'Previsto no Planejamento'
+        })\n• Saldo reserva ${escaparHtmlTelegram(reserva.name)}: <b>${formatarMoedaBR(
+          novoSaldoReserva
+        )}</b>\n• Saldo conta ${escaparHtmlTelegram(conta.name)}: <b>${formatarMoedaBR(
+          novoSaldoConta
         )}</b>\n\n<i>Errou algo? Envie /desfazer.</i>`,
       })
       return NextResponse.json({ ok: true })
