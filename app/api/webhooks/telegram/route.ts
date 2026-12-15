@@ -18,6 +18,7 @@ import {
   normalizarMoeda,
 } from '@/lib/monex-helpers'
 import {
+  baixarAudioTelegramBase64,
   encontrarPorNomeAproximado,
   enviarMensagemTelegram,
   escaparHtmlTelegram,
@@ -29,9 +30,9 @@ import {
 } from '@/lib/telegram-bot'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
-const MENSAGEM_AJUDA = `👋 <b>Monex no Telegram (v1)</b>
+const MENSAGEM_AJUDA = `👋 <b>Monex no Telegram</b>
 
-Mande gastos, receitas ou transferências em texto livre:
+Mande gastos, receitas ou transferências em <b>texto ou áudio</b>:
 • <i>"Gastei 35,90 no Uber no crédito C6"</i>
 • <i>"Comprei fone de 300 em 3x no C6"</i>
 • <i>"Paguei 120 de supermercado no Pix Nubank"</i>
@@ -48,6 +49,16 @@ interface TelegramUpdate {
   message?: {
     message_id?: number
     text?: string
+    voice?: {
+      file_id: string
+      duration?: number
+      mime_type?: string
+    }
+    audio?: {
+      file_id: string
+      duration?: number
+      mime_type?: string
+    }
     chat?: {
       id: number
       type?: string
@@ -207,19 +218,22 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ ok: true, status: 'server_misconfigured' })
   }
 
-  if (!msg.text || !msg.text.trim()) {
+  const textoBruto = msg.text?.trim() || ''
+  const audioFileId = msg.voice?.file_id || msg.audio?.file_id || null
+
+  if (!textoBruto && !audioFileId) {
     await enviarMensagemTelegram({
       chatId,
-      text: 'Por enquanto na v1 eu entendo mensagens de texto! Escreva algo como: <i>"Gastei 35,90 no Uber no crédito C6"</i>.',
+      text: 'Envie uma mensagem de <b>texto</b> ou <b>áudio</b>! Exemplo: <i>"Gastei 35,90 no Uber no crédito C6"</i>.',
     })
     return NextResponse.json({ ok: true })
   }
 
-  const texto = msg.text.trim()
+  const texto = textoBruto
 
   try {
     // 1. Fluxo de vínculo seguro: usuário enviou MONEX-XXXXXX (ou /start MONEX-XXXXXX)
-    const codigoVinculo = extrairCodigoVinculo(texto)
+    const codigoVinculo = texto ? extrairCodigoVinculo(texto) : null
     if (codigoVinculo) {
       const { data: perfilCodigo } = await admin
         .from('profiles')
@@ -295,22 +309,37 @@ export async function POST(request: NextRequest) {
     const userId = perfil.id as string
     const textoNorm = normalizarTextoBusca(texto.replace(/^\//, ''))
 
-    // 3. Comandos rápidos (instantâneos e sem gastar cota de IA)
-    if (['start', 'ajuda', 'help', 'menu', 'oi', 'ola', 'comandos'].includes(textoNorm)) {
-      await enviarMensagemTelegram({ chatId, text: MENSAGEM_AJUDA })
-      return NextResponse.json({ ok: true })
+    // 3. Comandos rápidos em texto (instantâneos e sem gastar cota de IA)
+    if (texto) {
+      if (['start', 'ajuda', 'help', 'menu', 'oi', 'ola', 'comandos'].includes(textoNorm)) {
+        await enviarMensagemTelegram({ chatId, text: MENSAGEM_AJUDA })
+        return NextResponse.json({ ok: true })
+      }
+
+      if (['saldo', 'saldos', 'meu saldo', 'quanto tenho'].includes(textoNorm)) {
+        const resumo = await montarResumoSaldos(admin, userId)
+        await enviarMensagemTelegram({ chatId, text: resumo })
+        return NextResponse.json({ ok: true })
+      }
+
+      if (['desfazer', 'cancelar ultimo', 'apagar ultimo'].includes(textoNorm)) {
+        const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId)
+        await enviarMensagemTelegram({ chatId, text: msgDesf })
+        return NextResponse.json({ ok: true })
+      }
     }
 
-    if (['saldo', 'saldos', 'meu saldo', 'quanto tenho'].includes(textoNorm)) {
-      const resumo = await montarResumoSaldos(admin, userId)
-      await enviarMensagemTelegram({ chatId, text: resumo })
-      return NextResponse.json({ ok: true })
-    }
-
-    if (['desfazer', 'cancelar ultimo', 'apagar ultimo'].includes(textoNorm)) {
-      const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId)
-      await enviarMensagemTelegram({ chatId, text: msgDesf })
-      return NextResponse.json({ ok: true })
+    // Se veio áudio/voz, baixa do Telegram em base64 para enviar direto ao Gemini multimodal
+    let audioPayload: { base64: string; mimeType: string } | null = null
+    if (!texto && audioFileId) {
+      audioPayload = await baixarAudioTelegramBase64({ fileId: audioFileId })
+      if (!audioPayload) {
+        await enviarMensagemTelegram({
+          chatId,
+          text: '⚠️ Não consegui baixar o seu áudio do Telegram. Tente gravar novamente ou enviar em texto.',
+        })
+        return NextResponse.json({ ok: true })
+      }
     }
 
     // 4. Carrega contexto real do usuário (contas, cartões, categorias) para o Gemini
@@ -344,19 +373,23 @@ export async function POST(request: NextRequest) {
 
     const hojeIso = obterDataHojeBRT()
 
-    const intent = await interpretarMensagemComGemini(texto, {
-      hojeIso,
-      contas: contas.map((c) => ({ id: c.id, name: c.name, account_type: c.account_type })),
-      cartoes: cartoes.map((c) => ({ id: c.id, name: c.name })),
-      categorias: categorias
-        .filter((c) => c.system_key !== 'cards_total')
-        .map((c) => ({
-          id: c.id,
-          name: c.name,
-          section: c.section,
-          parent_name: c.parent_id ? mapaCatsPorId[c.parent_id] ?? null : null,
-        })),
-    })
+    const intent = await interpretarMensagemComGemini(
+      texto,
+      {
+        hojeIso,
+        contas: contas.map((c) => ({ id: c.id, name: c.name, account_type: c.account_type })),
+        cartoes: cartoes.map((c) => ({ id: c.id, name: c.name })),
+        categorias: categorias
+          .filter((c) => c.system_key !== 'cards_total')
+          .map((c) => ({
+            id: c.id,
+            name: c.name,
+            section: c.section,
+            parent_name: c.parent_id ? mapaCatsPorId[c.parent_id] ?? null : null,
+          })),
+      },
+      audioPayload
+    )
 
     if (intent.action === 'help') {
       await enviarMensagemTelegram({ chatId, text: MENSAGEM_AJUDA })

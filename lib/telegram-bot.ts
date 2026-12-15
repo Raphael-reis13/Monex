@@ -112,14 +112,56 @@ export function encontrarPorNomeAproximado<T extends { name: string }>(
 }
 
 /**
+ * Baixa um áudio/voz do Telegram (formato .ogg) em base64 para envio direto ao Gemini multimodal.
+ */
+export async function baixarAudioTelegramBase64(params: {
+  fileId: string
+  botToken?: string
+}): Promise<{ base64: string; mimeType: string } | null> {
+  const token = (params.botToken || process.env.TELEGRAM_BOT_TOKEN || '').trim()
+  if (!token) return null
+
+  const metaResp = await fetch(
+    `https://api.telegram.org/bot${encodeURIComponent(token)}/getFile?file_id=${encodeURIComponent(
+      params.fileId
+    )}`
+  )
+  if (!metaResp.ok) return null
+
+  const metaJson = (await metaResp.json()) as {
+    ok?: boolean
+    result?: { file_path?: string }
+  }
+  const filePath = metaJson.result?.file_path
+  if (!metaJson.ok || !filePath) return null
+
+  const fileResp = await fetch(
+    `https://api.telegram.org/file/bot${encodeURIComponent(token)}/${filePath}`
+  )
+  if (!fileResp.ok) return null
+
+  const arrBuf = await fileResp.arrayBuffer()
+  const base64 = Buffer.from(arrBuf).toString('base64')
+  const mimeType = filePath.endsWith('.mp3')
+    ? 'audio/mpeg'
+    : filePath.endsWith('.m4a')
+      ? 'audio/mp4'
+      : 'audio/ogg'
+
+  return { base64, mimeType }
+}
+
+/**
  * Chama a Gemini REST API (tier gratuito do Google AI Studio) para interpretar
- * uma mensagem em linguagem natural e devolver um JSON estruturado pronto para gravação.
+ * uma mensagem em texto OU áudio em linguagem natural e devolver um JSON estruturado.
+ * Faz fallback automático entre modelos rápidos gratuitos se algum estiver com 429/404/503.
  */
 export async function interpretarMensagemComGemini(
   mensagem: string,
-  ctx: GeminiContextoUsuario
+  ctx: GeminiContextoUsuario,
+  audio?: { base64: string; mimeType: string } | null
 ): Promise<ParsedBotIntent> {
-  const apiKey = process.env.GEMINI_API_KEY
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim()
   if (!apiKey) {
     return {
       action: 'clarify',
@@ -128,7 +170,11 @@ export async function interpretarMensagemComGemini(
     }
   }
 
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+  const modeloPreferido = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim()
+  const modelosFallback = Array.from(
+    new Set([modeloPreferido, 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'])
+  )
+
   const listaContas = ctx.contas.map((c) => `${c.name} (${c.account_type})`).join(', ') || 'nenhuma'
   const listaCartoes = ctx.cartoes.map((c) => c.name).join(', ') || 'nenhum'
   const listaCatsDespesa =
@@ -141,6 +187,10 @@ export async function interpretarMensagemComGemini(
       .filter((c) => c.section === 'receita')
       .map((c) => (c.parent_name ? `${c.parent_name} > ${c.name}` : c.name))
       .join(', ') || 'Extras / Outros'
+
+  const entradaUsuario = audio
+    ? 'A entrada do usuário está no áudio anexado em português do Brasil. Ouça com atenção e extraia os dados financeiros.'
+    : `Mensagem do usuário:\n"""${mensagem}"""`
 
   const prompt = `Você é o assistente financeiro do app Monex no Telegram.
 Converta a mensagem do usuário em UM objeto JSON válido (sem markdown, sem comentários).
@@ -158,8 +208,8 @@ Regras obrigatórias:
      - "kind": "despesa" | "receita" | "transferencia"
      - "payment_method": "credito" | "debito" | "pix" | "boleto" | "dinheiro" | "transferencia"
      - "amount": número decimal positivo (ex: 35.9)
-     - "description": string curta e limpa (ex: "Uber", "Supermercado", "Freela")
-     - "date": "YYYY-MM-DD" (use "${ctx.hojeIso}" se não informada; calcule "ontem" ou "dia 10" corretamente)
+     - "description": string curta e limpa (ex: "Uber", "Supermercado", "Lava Jato", "Freela")
+     - "date": "YYYY-MM-DD" (use "${ctx.hojeIso}" se não informada; calcule "ontem", "sexta-feira" ou "dia 10" corretamente)
      - "account_name": nome exato da conta da lista acima ou null
      - "destination_account_name": nome da conta destino (somente se kind === "transferencia") ou null
      - "card_name": nome exato do cartão da lista acima (somente se payment_method === "credito") ou null
@@ -174,48 +224,95 @@ Regras obrigatórias:
 3. Quando mencionar "pix", "débito", "dinheiro" ou "boleto", preencha payment_method e account_name correspondentes.
 4. Para parcelamento no crédito ("300 em 3x"), "amount" deve ser o valor TOTAL da compra (300) e "installments" = 3.
 
-Mensagem do usuário:
-"""${mensagem}"""`
+${entradaUsuario}`
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
-
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
+  const parts: Array<Record<string, unknown>> = [{ text: prompt }]
+  if (audio) {
+    parts.push({
+      inline_data: {
+        mime_type: audio.mimeType,
+        data: audio.base64,
       },
-    }),
-  })
+    })
+  }
 
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '')
-    console.error('[Monex Telegram] Erro Gemini API:', resp.status, errText)
-    return {
-      action: 'clarify',
-      reply_message:
-        'Tive uma instabilidade temporária ao interpretar sua mensagem com a IA. Tente novamente em alguns segundos.',
+  let ultimoStatus = 0
+  let ultimoMotivo = ''
+  let rawText = ''
+
+  for (const model of modelosFallback) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent`
+
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      }),
+    })
+
+    if (!resp.ok) {
+      ultimoStatus = resp.status
+      const errText = await resp.text().catch(() => '')
+      console.error(`[Monex Telegram] Erro Gemini (${model}):`, resp.status, errText)
+
+      try {
+        const parsedErr = JSON.parse(errText) as { error?: { message?: string; status?: string } }
+        ultimoMotivo = parsedErr.error?.status || parsedErr.error?.message || ''
+      } catch {
+        ultimoMotivo = ''
+      }
+
+      // Em 404 (modelo indisponível), 429 (cota/rate limit) ou 5xx (instabilidade), tenta o próximo modelo
+      if (resp.status === 404 || resp.status === 429 || resp.status >= 500) {
+        continue
+      }
+      // Em 400/401/403 (chave inválida ou permissão), não adianta insistir em outros modelos
+      break
+    }
+
+    const json = (await resp.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> }
+      }>
+    }
+
+    rawText = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || ''
+    if (rawText) {
+      break
     }
   }
 
-  const json = (await resp.json()) as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> }
-    }>
-  }
-
-  const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || ''
   if (!rawText) {
+    if (ultimoStatus === 429) {
+      return {
+        action: 'clarify',
+        reply_message:
+          'A cota gratuita da Gemini API atingiu o limite temporário (HTTP 429). Aguarde 1 minuto ou confira o uso no Google AI Studio.',
+      }
+    }
+    if (ultimoStatus === 400 || ultimoStatus === 401 || ultimoStatus === 403) {
+      return {
+        action: 'clarify',
+        reply_message: `A chave GEMINI_API_KEY foi recusada pelo Google (HTTP ${ultimoStatus}${
+          ultimoMotivo ? ` • ${ultimoMotivo.slice(0, 60)}` : ''
+        }). Confira se ela foi copiada certinha na Vercel.`,
+      }
+    }
     return {
       action: 'clarify',
-      reply_message:
-        'Não consegui entender sua mensagem. Tente algo como: "Gastei 35,90 no Uber no crédito C6".',
+      reply_message: `Tive uma instabilidade ao falar com o Gemini${
+        ultimoStatus ? ` (HTTP ${ultimoStatus})` : ''
+      }. Tente novamente em alguns segundos.`,
     }
   }
 
