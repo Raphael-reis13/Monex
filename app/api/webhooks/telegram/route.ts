@@ -8,7 +8,9 @@ import {
   DbCardInvoice,
   DbCreditCard,
   DbReserve,
+  DbTelegramLink,
   DbTransaction,
+  TelegramLinkRole,
   adicionarMeses,
   calcularLimiteDisponivelCartao,
   calcularPeriodoFatura,
@@ -352,17 +354,30 @@ async function montarResumoReservas(admin: SupabaseClient, userId: string): Prom
   )}\n\n<b>Total reservado:</b> ${formatarMoedaBR(normalizarMoeda(total))}`
 }
 
+const MSG_SEM_PERMISSAO_CONSULTA =
+  '🔒 Seu vínculo está configurado como <b>Só lançamentos</b>. Você pode registrar movimentações e usar /ultimos ou /desfazer normalmente; peça ao administrador da conta para liberar consultas de saldo e extratos se precisar.'
+
+function extrairAutorTelegram(notes: string | null): string | null {
+  if (!notes || !notes.startsWith('via_telegram:')) return null
+  const nome = notes.slice('via_telegram:'.length).trim()
+  return nome || null
+}
+
 async function listarUltimosLancamentosTelegram(
   admin: SupabaseClient,
-  userId: string
+  userId: string,
+  filtroNotaExata?: string | null
 ): Promise<string> {
-  const { data, error } = await admin
+  let query = admin
     .from('transactions')
     .select('*')
     .eq('user_id', userId)
-    .eq('notes', 'via_telegram')
     .order('created_at', { ascending: false })
     .limit(15)
+
+  query = filtroNotaExata ? query.eq('notes', filtroNotaExata) : query.like('notes', 'via_telegram%')
+
+  const { data, error } = await query
 
   if (error || !data || data.length === 0) {
     return 'Você ainda não fez nenhum lançamento pelo Telegram.'
@@ -384,9 +399,11 @@ async function listarUltimosLancamentosTelegram(
   const linhas = unicos.map((tx, idx) => {
     const parc =
       tx.installment_total && tx.installment_total > 1 ? ` (${tx.installment_total}x)` : ''
+    const autor = extrairAutorTelegram(tx.notes)
+    const autorTag = autor ? ` • <i>por ${escaparHtmlTelegram(autor)}</i>` : ''
     return `${idx + 1}. <b>${escaparHtmlTelegram(tx.description)}</b>${parc} — ${formatarMoedaBR(
       Number(tx.amount)
-    )} <i>(${formatarDataCurtaBR(tx.date)})</i>`
+    )} <i>(${formatarDataCurtaBR(tx.date)})</i>${autorTag}`
   })
 
   return `🧾 <b>Últimos lançamentos via Telegram</b>\n\n${linhas.join(
@@ -396,15 +413,19 @@ async function listarUltimosLancamentosTelegram(
 
 async function desfazerUltimoLancamentoTelegram(
   admin: SupabaseClient,
-  userId: string
+  userId: string,
+  filtroNotaExata?: string | null
 ): Promise<string> {
-  const { data: ultimas, error } = await admin
+  let query = admin
     .from('transactions')
     .select('*')
     .eq('user_id', userId)
-    .eq('notes', 'via_telegram')
     .order('created_at', { ascending: false })
     .limit(1)
+
+  query = filtroNotaExata ? query.eq('notes', filtroNotaExata) : query.like('notes', 'via_telegram%')
+
+  const { data: ultimas, error } = await query
 
   if (error || !ultimas || ultimas.length === 0) {
     return 'Não encontrei nenhum lançamento recente feito pelo Telegram para desfazer.'
@@ -513,8 +534,56 @@ export async function POST(request: NextRequest) {
 
   try {
     // 1. Fluxo de vínculo seguro: usuário enviou MONEX-XXXXXX (ou /start MONEX-XXXXXX)
+    // Procura primeiro na tabela multi-membros `telegram_links` e mantém fallback em `profiles`.
     const codigoVinculo = texto ? extrairCodigoVinculo(texto) : null
     if (codigoVinculo) {
+      const { data: linkRow, error: errBuscaLink } = await admin
+        .from('telegram_links')
+        .select('*')
+        .eq('link_code', codigoVinculo)
+        .maybeSingle()
+
+      if (!errBuscaLink && linkRow) {
+        const alvo = linkRow as DbTelegramLink
+        if (alvo.link_expires_at && new Date(alvo.link_expires_at).getTime() < Date.now()) {
+          await enviarMensagemTelegram({
+            chatId,
+            text: '⏰ Esse código expirou. Gere um novo código no Monex em <b>Perfil → Automação Telegram</b>.',
+          })
+          return NextResponse.json({ ok: true })
+        }
+
+        const { error: errAtiv } = await admin
+          .from('telegram_links')
+          .update({
+            telegram_chat_id: chatId,
+            telegram_username: username ? `@${username}` : null,
+            verified_at: new Date().toISOString(),
+            link_code: null,
+            link_expires_at: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', alvo.id)
+
+        if (errAtiv) {
+          await enviarMensagemTelegram({
+            chatId,
+            text: '⚠️ Este Telegram já está vinculado a uma conta Monex. Desvincule lá primeiro antes de vincular novamente.',
+          })
+          return NextResponse.json({ ok: true })
+        }
+
+        const papelTexto = alvo.role === 'member' ? 'Só lançamentos' : 'Acesso completo'
+        await enviarMensagemTelegram({
+          chatId,
+          text: `✅ <b>Telegram vinculado com sucesso como ${escaparHtmlTelegram(
+            alvo.label
+          )}!</b>\n<i>Permissão: ${papelTexto}</i>\n\nAgora é só mandar seus gastos aqui em texto ou áudio. Exemplo:\n• <i>"Gastei 35,90 no Uber no crédito C6"</i>\n• <i>"Paguei 80 de mercado no Pix Nubank"</i>\n\nDigite /ajuda a qualquer momento para ver os comandos.`,
+        })
+        return NextResponse.json({ ok: true })
+      }
+
+      // Fallback legado em `profiles` (caso a tabela `telegram_links` ainda não tenha sido criada)
       const { data: perfilCodigo } = await admin
         .from('profiles')
         .select('id, full_name, telegram_link_expires_at')
@@ -565,28 +634,52 @@ export async function POST(request: NextRequest) {
         : ''
       await enviarMensagemTelegram({
         chatId,
-        text: `✅ <b>Telegram vinculado com sucesso${primeiroNome}!</b>\n\nAgora é só mandar seus gastos aqui em texto livre. Exemplo:\n• <i>"Gastei 35,90 no Uber no crédito C6"</i>\n• <i>"Paguei 80 de mercado no Pix Nubank"</i>\n\nDigite /ajuda a qualquer momento para ver os comandos.`,
+        text: `✅ <b>Telegram vinculado com sucesso${primeiroNome}!</b>\n\nAgora é só mandar seus gastos aqui em texto ou áudio. Exemplo:\n• <i>"Gastei 35,90 no Uber no crédito C6"</i>\n• <i>"Paguei 80 de mercado no Pix Nubank"</i>\n\nDigite /ajuda a qualquer momento para ver os comandos.`,
       })
       return NextResponse.json({ ok: true })
     }
 
-    // 2. Identifica usuário verificado pelo chat_id
-    const { data: perfil } = await admin
-      .from('profiles')
-      .select('id, full_name')
+    // 2. Identifica usuário e permissão pelo chat_id (prioriza `telegram_links`, fallback em `profiles`)
+    let userId: string | null = null
+    let memberLabel = ''
+    let memberRole: TelegramLinkRole = 'admin'
+
+    const { data: linkVerificado, error: errLinkVerif } = await admin
+      .from('telegram_links')
+      .select('user_id, label, role')
       .eq('telegram_chat_id', chatId)
-      .not('telegram_verified_at', 'is', null)
+      .not('verified_at', 'is', null)
       .maybeSingle()
 
-    if (!perfil) {
+    if (!errLinkVerif && linkVerificado) {
+      userId = linkVerificado.user_id as string
+      memberLabel = String(linkVerificado.label || '').trim()
+      memberRole = linkVerificado.role === 'member' ? 'member' : 'admin'
+    } else {
+      const { data: perfil } = await admin
+        .from('profiles')
+        .select('id, full_name')
+        .eq('telegram_chat_id', chatId)
+        .not('telegram_verified_at', 'is', null)
+        .maybeSingle()
+
+      if (perfil) {
+        userId = perfil.id as string
+        memberLabel = String(perfil.full_name || '').split(' ')[0]?.trim() || ''
+        memberRole = 'admin'
+      }
+    }
+
+    if (!userId) {
       await enviarMensagemTelegram({
         chatId,
-        text: '🔒 Seu Telegram ainda não está vinculado ao Monex.\n\n<b>Como ativar em 10 segundos:</b>\n1. Abra o Monex e clique no seu <b>Perfil</b>.\n2. Em <b>Automação Telegram</b>, clique em <b>Gerar código de vínculo</b>.\n3. Envie o código <code>MONEX-XXXXXX</code> aqui nesta conversa.',
+        text: '🔒 Seu Telegram ainda não está vinculado ao Monex.\n\n<b>Como ativar em 10 segundos:</b>\n1. Abra o Monex e clique no seu <b>Perfil</b>.\n2. Em <b>Automação Telegram</b>, clique em <b>Adicionar pessoa / Gerar código</b>.\n3. Envie o código <code>MONEX-XXXXXX</code> aqui nesta conversa.',
       })
       return NextResponse.json({ ok: true })
     }
 
-    const userId = perfil.id as string
+    const notaOrigem = memberLabel ? `via_telegram:${memberLabel}` : 'via_telegram'
+    const filtroNotaPropria = memberRole === 'member' ? notaOrigem : null
     const textoNorm = normalizarTextoBusca(texto.replace(/^\//, ''))
 
     // 3. Comandos rápidos em texto (instantâneos e sem gastar cota de IA)
@@ -597,25 +690,33 @@ export async function POST(request: NextRequest) {
       }
 
       if (['saldo', 'saldos', 'meu saldo', 'quanto tenho'].includes(textoNorm)) {
+        if (memberRole === 'member') {
+          await enviarMensagemTelegram({ chatId, text: MSG_SEM_PERMISSAO_CONSULTA })
+          return NextResponse.json({ ok: true })
+        }
         const resumo = await montarResumoSaldos(admin, userId)
         await enviarMensagemTelegram({ chatId, text: resumo })
         return NextResponse.json({ ok: true })
       }
 
       if (['reservas', 'reserva', 'caixinhas', 'caixinha', 'metas'].includes(textoNorm)) {
+        if (memberRole === 'member') {
+          await enviarMensagemTelegram({ chatId, text: MSG_SEM_PERMISSAO_CONSULTA })
+          return NextResponse.json({ ok: true })
+        }
         const resumo = await montarResumoReservas(admin, userId)
         await enviarMensagemTelegram({ chatId, text: resumo })
         return NextResponse.json({ ok: true })
       }
 
       if (['ultimos', 'ultimo', 'historico', 'recentes'].includes(textoNorm)) {
-        const lista = await listarUltimosLancamentosTelegram(admin, userId)
+        const lista = await listarUltimosLancamentosTelegram(admin, userId, filtroNotaPropria)
         await enviarMensagemTelegram({ chatId, text: lista })
         return NextResponse.json({ ok: true })
       }
 
       if (['desfazer', 'cancelar ultimo', 'apagar ultimo'].includes(textoNorm)) {
-        const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId)
+        const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId, filtroNotaPropria)
         await enviarMensagemTelegram({ chatId, text: msgDesf })
         return NextResponse.json({ ok: true })
       }
@@ -697,18 +798,30 @@ export async function POST(request: NextRequest) {
     }
 
     if (intent.action === 'balance_summary') {
+      if (memberRole === 'member') {
+        await enviarMensagemTelegram({ chatId, text: MSG_SEM_PERMISSAO_CONSULTA })
+        return NextResponse.json({ ok: true })
+      }
       const resumo = await montarResumoSaldos(admin, userId)
       await enviarMensagemTelegram({ chatId, text: resumo })
       return NextResponse.json({ ok: true })
     }
 
     if (intent.action === 'reserves_summary') {
+      if (memberRole === 'member') {
+        await enviarMensagemTelegram({ chatId, text: MSG_SEM_PERMISSAO_CONSULTA })
+        return NextResponse.json({ ok: true })
+      }
       const resumo = await montarResumoReservas(admin, userId)
       await enviarMensagemTelegram({ chatId, text: resumo })
       return NextResponse.json({ ok: true })
     }
 
     if (intent.action === 'recent_card_purchases') {
+      if (memberRole === 'member') {
+        await enviarMensagemTelegram({ chatId, text: MSG_SEM_PERMISSAO_CONSULTA })
+        return NextResponse.json({ ok: true })
+      }
       const listaCompras = await montarUltimasComprasCartao({
         admin,
         userId,
@@ -723,6 +836,10 @@ export async function POST(request: NextRequest) {
     }
 
     if (intent.action === 'recent_incomes') {
+      if (memberRole === 'member') {
+        await enviarMensagemTelegram({ chatId, text: MSG_SEM_PERMISSAO_CONSULTA })
+        return NextResponse.json({ ok: true })
+      }
       const listaReceitas = await montarUltimasReceitas({
         admin,
         userId,
@@ -736,7 +853,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (intent.action === 'undo_last') {
-      const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId)
+      const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId, filtroNotaPropria)
       await enviarMensagemTelegram({ chatId, text: msgDesf })
       return NextResponse.json({ ok: true })
     }
@@ -902,7 +1019,7 @@ export async function POST(request: NextRequest) {
             provision_source_type: provisaoParcela > 0 ? provTipoFinal : null,
             provision_source_name: provisaoParcela > 0 ? provNomeFinal : null,
             show_in_planning: false,
-            notes: 'via_telegram',
+            notes: notaOrigem,
           })
           .select('id')
           .single()
@@ -1093,7 +1210,7 @@ export async function POST(request: NextRequest) {
         account_id: conta.id,
         reserve_id: reserva.id,
         show_in_planning: !alreadyPaid,
-        notes: 'via_telegram',
+        notes: notaOrigem,
       })
       if (errRes) throw errRes
 
@@ -1150,7 +1267,7 @@ export async function POST(request: NextRequest) {
         account_id: origem.id,
         destination_account_id: destino.id,
         show_in_planning: !alreadyPaid,
-        notes: 'via_telegram',
+        notes: notaOrigem,
       })
       if (errTr) throw errTr
 
@@ -1220,7 +1337,7 @@ export async function POST(request: NextRequest) {
       account_id: conta.id,
       category_id: categoriaEncontrada?.id ?? null,
       show_in_planning: !alreadyPaid,
-      notes: 'via_telegram',
+      notes: notaOrigem,
     })
     if (errTx) throw errTx
 

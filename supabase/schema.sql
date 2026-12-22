@@ -254,6 +254,33 @@ create unique index if not exists idx_profiles_telegram_chat_unique
   on public.profiles(telegram_chat_id)
   where telegram_chat_id is not null;
 
+-- -----------------------------------------------------------------------------
+-- 10. VÍNCULOS MULTI-MEMBROS DO TELEGRAM (casal, família ou equipe na mesma conta)
+-- -----------------------------------------------------------------------------
+create table if not exists public.telegram_links (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  label text not null default 'Principal',
+  role text not null default 'admin' check (role in ('admin', 'member')),
+  telegram_chat_id text,
+  telegram_username text,
+  verified_at timestamptz,
+  link_code text,
+  link_expires_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_telegram_links_user on public.telegram_links(user_id);
+
+create unique index if not exists idx_telegram_links_chat_unique
+  on public.telegram_links(telegram_chat_id)
+  where telegram_chat_id is not null;
+
+create unique index if not exists idx_telegram_links_code_unique
+  on public.telegram_links(link_code)
+  where link_code is not null;
+
 -- =============================================================================
 -- ROW LEVEL SECURITY (RLS) — CADA USUÁRIO SÓ VÊ E EDITA OS PRÓPRIOS DADOS
 -- =============================================================================
@@ -266,6 +293,7 @@ alter table public.card_invoices enable row level security;
 alter table public.transactions enable row level security;
 alter table public.monthly_budget_estimates enable row level security;
 alter table public.profiles enable row level security;
+alter table public.telegram_links enable row level security;
 
 -- Políticas por tabela (SELECT / INSERT / UPDATE / DELETE somente onde auth.uid() = user_id)
 do $$
@@ -280,7 +308,8 @@ begin
     'recurring_rules',
     'card_invoices',
     'transactions',
-    'monthly_budget_estimates'
+    'monthly_budget_estimates',
+    'telegram_links'
   ]
   loop
     execute format('drop policy if exists "users_manage_own_%s" on public.%I;', tbl, tbl);

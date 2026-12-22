@@ -4,7 +4,12 @@ import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { isDemoMode } from '@/lib/demo-store'
-import { DbProfile, PreferredCurrency } from '@/lib/monex-helpers'
+import {
+  DbProfile,
+  DbTelegramLink,
+  PreferredCurrency,
+  TelegramLinkRole,
+} from '@/lib/monex-helpers'
 import {
   AlertCircle,
   AlertTriangle,
@@ -16,6 +21,7 @@ import {
   KeyRound,
   Loader2,
   MapPin,
+  Plus,
   RotateCcw,
   Save,
   Search,
@@ -24,6 +30,7 @@ import {
   Trash2,
   Unlink,
   User,
+  Users,
   X,
 } from 'lucide-react'
 
@@ -104,13 +111,13 @@ export default function ModalPerfil({
   const [preferredCurrency, setPreferredCurrency] = useState<PreferredCurrency>('BRL')
   const [salvandoDados, setSalvandoDados] = useState(false)
 
-  // Automação Telegram (vínculo verificado)
-  const [tgChatId, setTgChatId] = useState<string | null>(null)
-  const [tgUsername, setTgUsername] = useState<string | null>(null)
-  const [tgVerifiedAt, setTgVerifiedAt] = useState<string | null>(null)
-  const [tgLinkCode, setTgLinkCode] = useState<string | null>(null)
+  // Automação Telegram (múltiplos vínculos: casal, família ou equipe)
+  const [tgLinks, setTgLinks] = useState<DbTelegramLink[]>([])
+  const [tgTabelaPronta, setTgTabelaPronta] = useState(true)
+  const [tgNovoNome, setTgNovoNome] = useState('')
+  const [tgNovaPermissao, setTgNovaPermissao] = useState<TelegramLinkRole>('admin')
   const [tgProcessando, setTgProcessando] = useState(false)
-  const [tgCopiado, setTgCopiado] = useState(false)
+  const [tgCopiadoId, setTgCopiadoId] = useState<string | null>(null)
 
   // Alteração de senha
   const [novaSenha, setNovaSenha] = useState('')
@@ -174,14 +181,57 @@ export default function ModalPerfil({
         setCity(perfil?.city ?? '')
         setStateUf(perfil?.state ?? '')
         setPreferredCurrency(perfil?.preferred_currency ?? 'BRL')
-        setTgChatId(perfil?.telegram_chat_id ?? null)
-        setTgUsername(perfil?.telegram_username ?? null)
-        setTgVerifiedAt(perfil?.telegram_verified_at ?? null)
-        const expira = perfil?.telegram_link_expires_at
-          ? new Date(perfil.telegram_link_expires_at).getTime()
-          : 0
-        setTgLinkCode(perfil?.telegram_link_code && expira > Date.now() ? perfil.telegram_link_code : null)
-        setTgCopiado(false)
+        setTgNovoNome('')
+        setTgNovaPermissao('admin')
+        setTgCopiadoId(null)
+
+        if (!isDemoMode()) {
+          const { data: linksData, error: errLinks } = await supabase!
+            .from('telegram_links')
+            .select('*')
+            .eq('user_id', userId)
+            .order('created_at', { ascending: true })
+
+          if (!ativo) return
+
+          if (errLinks) {
+            setTgTabelaPronta(false)
+            // Fallback visual caso a tabela nova ainda não tenha sido criada no Supabase
+            if (perfil?.telegram_chat_id && perfil?.telegram_verified_at) {
+              setTgLinks([
+                {
+                  id: 'legacy-profile',
+                  user_id: userId,
+                  label: perfil.full_name?.trim() || 'Principal',
+                  role: 'admin',
+                  telegram_chat_id: perfil.telegram_chat_id,
+                  telegram_username: perfil.telegram_username ?? null,
+                  verified_at: perfil.telegram_verified_at,
+                  link_code: null,
+                  link_expires_at: null,
+                  created_at: perfil.created_at,
+                  updated_at: perfil.updated_at,
+                },
+              ])
+            } else {
+              setTgLinks([])
+            }
+          } else {
+            setTgTabelaPronta(true)
+            const agoraMs = Date.now()
+            const validos = ((linksData as DbTelegramLink[]) ?? []).filter((l) => {
+              if (l.verified_at && l.telegram_chat_id) return true
+              if (l.link_code && l.link_expires_at) {
+                return new Date(l.link_expires_at).getTime() > agoraMs
+              }
+              return false
+            })
+            setTgLinks(validos)
+          }
+        } else {
+          setTgLinks([])
+          setTgTabelaPronta(true)
+        }
       } finally {
         if (ativo) setCarregandoDados(false)
       }
@@ -259,12 +309,13 @@ export default function ModalPerfil({
     }
   }
 
-  const handleGerarCodigoTelegram = async () => {
+  const handleAdicionarVinculoTelegram = async () => {
     if (!supabase || !userId) return
     if (isDemoMode()) {
       setErro('O vínculo com Telegram só funciona em uma conta real (não no modo demonstração).')
       return
     }
+    const nomePessoa = tgNovoNome.trim() || (tgLinks.length === 0 ? fullName.trim() || 'Principal' : 'Novo membro')
     setErro(null)
     setSucesso(null)
     setTgProcessando(true)
@@ -272,74 +323,119 @@ export default function ModalPerfil({
     const expiraIso = new Date(Date.now() + 15 * 60 * 1000).toISOString()
 
     try {
-      const { error } = await supabase.from('profiles').upsert(
-        {
-          id: userId,
-          telegram_link_code: novoCodigo,
-          telegram_link_expires_at: expiraIso,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      )
+      const { data: criado, error } = await supabase
+        .from('telegram_links')
+        .insert({
+          user_id: userId,
+          label: nomePessoa,
+          role: tgNovaPermissao,
+          link_code: novoCodigo,
+          link_expires_at: expiraIso,
+        })
+        .select('*')
+        .single()
 
-      if (error) {
-        const msg = error.message.toLowerCase()
-        if (msg.includes('telegram_link_code')) {
+      if (error || !criado) {
+        const msg = (error?.message || '').toLowerCase()
+        if (msg.includes('telegram_links')) {
+          setTgTabelaPronta(false)
           setErro(
-            'As colunas de Telegram ainda não foram criadas no Supabase. Rode o SQL de atualização do Telegram no SQL Editor primeiro.'
+            'A tabela "telegram_links" ainda não foi criada no Supabase. Rode o SQL de atualização de múltiplos vínculos no SQL Editor primeiro.'
           )
         } else {
-          setErro(`Erro ao gerar código de vínculo: ${error.message}`)
+          setErro(`Erro ao gerar código de vínculo: ${error?.message || ''}`)
         }
         return
       }
 
-      setTgLinkCode(novoCodigo)
-      setTgCopiado(false)
-      setSucesso('Código gerado! Envie ele para o seu bot do Monex no Telegram em até 15 minutos.')
+      setTgTabelaPronta(true)
+      setTgLinks((prev) => [...prev, criado as DbTelegramLink])
+      setTgNovoNome('')
+      setTgCopiadoId(null)
+      setSucesso(
+        `Código gerado para "${nomePessoa}"! Peça para essa pessoa enviar ${novoCodigo} no bot do Monex no Telegram em até 15 minutos.`
+      )
     } finally {
       setTgProcessando(false)
     }
   }
 
-  const handleDesvincularTelegram = async () => {
-    if (!supabase || !userId) return
+  const handleAlterarPermissaoTelegram = async (link: DbTelegramLink) => {
+    if (!supabase || !userId || link.id === 'legacy-profile') return
+    const novaRole: TelegramLinkRole = link.role === 'admin' ? 'member' : 'admin'
     setErro(null)
     setSucesso(null)
     setTgProcessando(true)
     try {
       const { error } = await supabase
-        .from('profiles')
-        .update({
-          telegram_chat_id: null,
-          telegram_username: null,
-          telegram_verified_at: null,
-          telegram_link_code: null,
-          telegram_link_expires_at: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', userId)
+        .from('telegram_links')
+        .update({ role: novaRole, updated_at: new Date().toISOString() })
+        .eq('id', link.id)
+        .eq('user_id', userId)
 
       if (error) {
-        setErro(`Erro ao desvincular Telegram: ${error.message}`)
+        setErro(`Erro ao alterar permissão: ${error.message}`)
         return
       }
-      setTgChatId(null)
-      setTgUsername(null)
-      setTgVerifiedAt(null)
-      setTgLinkCode(null)
-      setSucesso('Telegram desvinculado com sucesso.')
+      setTgLinks((prev) =>
+        prev.map((item) => (item.id === link.id ? { ...item, role: novaRole } : item))
+      )
+      setSucesso(
+        `Permissão de "${link.label}" alterada para ${
+          novaRole === 'admin' ? 'Acesso completo' : 'Só lançamentos'
+        }.`
+      )
     } finally {
       setTgProcessando(false)
     }
   }
 
-  const handleCopiarCodigoTg = async () => {
-    if (!tgLinkCode) return
+  const handleRemoverVinculoTelegram = async (link: DbTelegramLink) => {
+    if (!supabase || !userId) return
+    setErro(null)
+    setSucesso(null)
+    setTgProcessando(true)
     try {
-      await navigator.clipboard.writeText(tgLinkCode)
-      setTgCopiado(true)
-      window.setTimeout(() => setTgCopiado(false), 2000)
+      if (link.id !== 'legacy-profile') {
+        const { error } = await supabase
+          .from('telegram_links')
+          .delete()
+          .eq('id', link.id)
+          .eq('user_id', userId)
+
+        if (error) {
+          setErro(`Erro ao remover vínculo: ${error.message}`)
+          return
+        }
+      }
+
+      // Limpa também o campo legado em profiles se o chat_id removido coincidir
+      if (link.telegram_chat_id) {
+        await supabase
+          .from('profiles')
+          .update({
+            telegram_chat_id: null,
+            telegram_username: null,
+            telegram_verified_at: null,
+          })
+          .eq('id', userId)
+          .eq('telegram_chat_id', link.telegram_chat_id)
+      }
+
+      setTgLinks((prev) => prev.filter((item) => item.id !== link.id))
+      setSucesso(`Vínculo de "${link.label}" removido com sucesso.`)
+    } finally {
+      setTgProcessando(false)
+    }
+  }
+
+  const handleCopiarCodigoTg = async (linkId: string, codigo: string) => {
+    try {
+      await navigator.clipboard.writeText(codigo)
+      setTgCopiadoId(linkId)
+      window.setTimeout(() => {
+        setTgCopiadoId((curr) => (curr === linkId ? null : curr))
+      }, 2000)
     } catch {}
   }
 
@@ -772,94 +868,168 @@ export default function ModalPerfil({
                       </select>
                     </div>
 
-                    {/* Automação Telegram */}
-                    <div className="sm:col-span-2 bg-[#0b0f19] border border-sky-500/25 rounded-2xl p-3.5 space-y-2.5">
+                    {/* Automação Telegram — Múltiplos vínculos (casal, família ou equipe) */}
+                    <div className="sm:col-span-2 bg-[#0b0f19] border border-sky-500/25 rounded-2xl p-3.5 space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <Send className="w-4 h-4 text-sky-400 shrink-0" />
                           <div>
-                            <h4 className="text-xs font-semibold text-white">
+                            <h4 className="text-xs font-semibold text-white flex items-center gap-1.5">
                               Automação Telegram (Bot IA)
+                              <Users className="w-3.5 h-3.5 text-sky-400/80" />
                             </h4>
                             <p className="text-[11px] text-gray-400">
-                              Lance gastos em texto direto pelo Telegram com Gemini.
+                              Vincule um ou mais Telegrams (ex.: você, parceira ou equipe) para lançar nesta conta.
                             </p>
                           </div>
                         </div>
 
-                        {tgVerifiedAt && tgChatId ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-                            Vinculado
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-gray-800 text-gray-400 border border-gray-700 shrink-0">
-                            Não vinculado
-                          </span>
-                        )}
+                        {(() => {
+                          const qtdAtivos = tgLinks.filter(
+                            (l) => Boolean(l.verified_at && l.telegram_chat_id)
+                          ).length
+                          return qtdAtivos > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                              {qtdAtivos === 1 ? '1 vinculado' : `${qtdAtivos} vinculados`}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-gray-800 text-gray-400 border border-gray-700 shrink-0">
+                              Não vinculado
+                            </span>
+                          )
+                        })()}
                       </div>
 
-                      {tgVerifiedAt && tgChatId ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                          <span className="text-[11px] text-gray-300">
-                            Conta vinculada:{' '}
-                            <strong className="text-sky-300">
-                              {tgUsername || `Chat ${tgChatId}`}
-                            </strong>
-                          </span>
-                          <button
-                            type="button"
-                            disabled={tgProcessando}
-                            onClick={handleDesvincularTelegram}
-                            className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/25 flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <Unlink className="w-3 h-3" />
-                            Desvincular
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="space-y-2 pt-1">
-                          {tgLinkCode && (
-                            <div className="flex items-center justify-between gap-2 bg-[#111827] border border-sky-500/30 rounded-xl px-3 py-2">
-                              <div>
-                                <span className="block text-[10px] text-gray-400">
-                                  Envie este código no seu bot do Telegram (válido por 15 min):
-                                </span>
-                                <span className="text-sm font-mono font-bold text-sky-300 tracking-wider">
-                                  {tgLinkCode}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={handleCopiarCodigoTg}
-                                className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 flex items-center gap-1 cursor-pointer shrink-0"
-                              >
-                                {tgCopiado ? (
-                                  <>
-                                    <Check className="w-3 h-3" /> Copiado
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="w-3 h-3" /> Copiar
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={tgProcessando}
-                            onClick={handleGerarCodigoTelegram}
-                            className="px-3 py-1.5 rounded-xl text-[11px] font-medium bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 transition-colors cursor-pointer disabled:opacity-50"
-                          >
-                            {tgProcessando
-                              ? 'Gerando código...'
-                              : tgLinkCode
-                                ? 'Gerar novo código'
-                                : 'Gerar código de vínculo'}
-                          </button>
+                      {!tgTabelaPronta && (
+                        <div className="bg-amber-500/10 border border-amber-500/30 text-amber-200 px-3 py-2 rounded-xl text-[11px]">
+                          Rode o SQL da tabela <code>telegram_links</code> no Supabase para liberar múltiplos vínculos.
                         </div>
                       )}
+
+                      {/* Lista de vínculos ativos e convites pendentes */}
+                      {tgLinks.length > 0 && (
+                        <div className="space-y-2">
+                          {tgLinks.map((link) => {
+                            const ativo = Boolean(link.verified_at && link.telegram_chat_id)
+                            return (
+                              <div
+                                key={link.id}
+                                className="bg-[#111827] border border-gray-800 rounded-xl px-3 py-2.5 flex flex-col gap-2"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-xs font-semibold text-white">
+                                        {link.label}
+                                      </span>
+                                      {ativo ? (
+                                        <span className="text-[10px] font-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.5 rounded-full">
+                                          {link.telegram_username || `Chat ${link.telegram_chat_id}`}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[10px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 rounded-full">
+                                          Aguardando código
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-[10px] text-gray-400 mt-0.5">
+                                      {link.role === 'admin'
+                                        ? 'Acesso completo (lançamentos + saldos e consultas)'
+                                        : 'Só lançamentos (não consulta saldos nem extratos)'}
+                                    </p>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {link.id !== 'legacy-profile' && (
+                                      <button
+                                        type="button"
+                                        disabled={tgProcessando}
+                                        onClick={() => void handleAlterarPermissaoTelegram(link)}
+                                        className="px-2 py-1 rounded-lg text-[10px] font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer disabled:opacity-50"
+                                        title="Alternar entre Acesso completo e Só lançamentos"
+                                      >
+                                        {link.role === 'admin' ? 'Tornar restrito' : 'Dar acesso total'}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={tgProcessando}
+                                      onClick={() => void handleRemoverVinculoTelegram(link)}
+                                      className="px-2 py-1 rounded-lg text-[10px] font-medium bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/25 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                      title="Desvincular / cancelar convite"
+                                    >
+                                      <Unlink className="w-3 h-3" />
+                                      {ativo ? 'Desvincular' : 'Cancelar'}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {!ativo && link.link_code && (
+                                  <div className="flex items-center justify-between gap-2 bg-[#0b0f19] border border-sky-500/30 rounded-lg px-2.5 py-1.5">
+                                    <div>
+                                      <span className="block text-[10px] text-gray-400">
+                                        Envie este código no bot do Telegram (válido por 15 min):
+                                      </span>
+                                      <span className="text-xs font-mono font-bold text-sky-300 tracking-wider">
+                                        {link.link_code}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopiarCodigoTg(link.id, link.link_code!)}
+                                      className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 flex items-center gap-1 cursor-pointer shrink-0"
+                                    >
+                                      {tgCopiadoId === link.id ? (
+                                        <>
+                                          <Check className="w-3 h-3" /> Copiado
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" /> Copiar
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+
+                      {/* Formulário para adicionar uma nova pessoa */}
+                      <div className="pt-1 border-t border-gray-800/80 space-y-2">
+                        <span className="block text-[11px] font-medium text-gray-300">
+                          {tgLinks.length > 0 ? 'Adicionar outra pessoa' : 'Vincular primeiro Telegram'}
+                        </span>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={tgNovoNome}
+                            onChange={(e) => setTgNovoNome(e.target.value)}
+                            placeholder="Nome / apelido (ex.: Namorada, João)"
+                            className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-sky-500"
+                          />
+                          <select
+                            value={tgNovaPermissao}
+                            onChange={(e) => setTgNovaPermissao(e.target.value as TelegramLinkRole)}
+                            className="w-full bg-[#1f2937] border border-gray-700 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-sky-500"
+                          >
+                            <option value="admin">Acesso completo (lançar + consultar)</option>
+                            <option value="member">Só lançamentos (sem ver saldos)</option>
+                          </select>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={tgProcessando}
+                          onClick={() => void handleAdicionarVinculoTelegram()}
+                          className="px-3 py-1.5 rounded-xl text-[11px] font-medium bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          {tgProcessando ? 'Gerando código...' : 'Gerar código de vínculo'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 

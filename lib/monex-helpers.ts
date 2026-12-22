@@ -20,6 +20,22 @@ export interface DbProfile {
   created_at: string
 }
 
+export type TelegramLinkRole = 'admin' | 'member'
+
+export interface DbTelegramLink {
+  id: string
+  user_id: string
+  label: string
+  role: TelegramLinkRole
+  telegram_chat_id: string | null
+  telegram_username: string | null
+  verified_at: string | null
+  link_code: string | null
+  link_expires_at: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface DbAccount {
   id: string
   user_id: string
