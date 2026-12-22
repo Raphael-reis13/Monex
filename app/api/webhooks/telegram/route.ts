@@ -19,6 +19,7 @@ import {
   getDatasFatura,
   normalizarMoeda,
   selecionarUltimasComprasCartao,
+  selecionarUltimasReceitas,
 } from '@/lib/monex-helpers'
 import {
   baixarAudioTelegramBase64,
@@ -54,7 +55,8 @@ Mande gastos, receitas, transferências ou reservas em <b>texto ou áudio</b>:
 
 <b>Consultas por texto ou áudio:</b>
 • <i>"Me mande as últimas 10 compras no C6"</i>
-• <i>"Últimas 15 compras gerais nos cartões"</i>`
+• <i>"Últimas 15 compras gerais nos cartões"</i>
+• <i>"Me mande as últimas 10 receitas"</i>`
 
 interface TelegramUpdate {
   update_id?: number
@@ -237,6 +239,82 @@ async function montarUltimasComprasCartao(params: {
   return `💳 <b>Últimas ${itens.length} compras • ${tituloEscopo}</b>\n<i>(até hoje, ${formatarDataCurtaBR(
     hojeIso
   )})</i>\n\n${linhas.join('\n')}\n\n<b>Total listado:</b> ${formatarMoedaBR(
+    normalizarMoeda(soma)
+  )}`
+}
+
+async function montarUltimasReceitas(params: {
+  admin: SupabaseClient
+  userId: string
+  contas: DbAccount[]
+  hojeIso: string
+  accountName?: string | null
+  limit?: number | null
+}): Promise<string> {
+  const { admin, userId, contas, hojeIso, accountName, limit } = params
+  const qtd = Math.min(30, Math.max(1, Math.round(Number(limit) || 10)))
+
+  let contaAlvo: DbAccount | null = null
+  if (accountName) {
+    contaAlvo = encontrarPorNomeAproximado(contas, accountName)
+    if (!contaAlvo) {
+      const listaContas = contas.map((c) => `• <b>${escaparHtmlTelegram(c.name)}</b>`).join('\n')
+      return `🏦 Não encontrei a conta <b>${escaparHtmlTelegram(
+        accountName
+      )}</b>.\n\nSuas contas ativas:\n${listaContas}\n\nOu peça <i>"Últimas ${qtd} receitas"</i> para ver de todas as contas.`
+    }
+  }
+
+  const resTx = await fetchAllTransactions(admin, {
+    inFilter: { column: 'user_id', values: [userId] },
+  })
+  const txs = (resTx.data as DbTransaction[]) ?? []
+
+  const itens = selecionarUltimasReceitas({
+    transactions: txs,
+    hojeIso,
+    accountId: contaAlvo?.id ?? null,
+    limit: qtd,
+  })
+
+  const tituloEscopo = contaAlvo
+    ? escaparHtmlTelegram(contaAlvo.name)
+    : 'Todas as contas'
+
+  if (itens.length === 0) {
+    return `📈 Nenhuma receita recebida até hoje (${formatarDataCurtaBR(
+      hojeIso
+    )}) em <b>${tituloEscopo}</b>.`
+  }
+
+  const mapaContas: Record<string, string> = {}
+  contas.forEach((c) => {
+    mapaContas[c.id] = c.name
+  })
+
+  let soma = 0
+  const linhas = itens.map((tx, idx) => {
+    soma += Number(tx.amount) || 0
+    const dataRef = tx.paid_date || tx.date
+    const tagConta =
+      !contaAlvo && tx.account_id && mapaContas[tx.account_id]
+        ? ` <i>[${escaparHtmlTelegram(mapaContas[tx.account_id])}]</i>`
+        : ''
+    const tagTipo =
+      tx.kind === 'reembolso_terceiro'
+        ? ' <i>(reembolso)</i>'
+        : tx.kind === 'rendimento_reserva'
+          ? ' <i>(rendimento)</i>'
+          : ''
+
+    return `${idx + 1}. <code>${formatarDataCurtaBR(dataRef)}</code> • <b>${escaparHtmlTelegram(
+      tx.description
+    )}</b> — <b>+ ${formatarMoedaBR(Number(tx.amount))}</b>${tagConta}${tagTipo}`
+  })
+
+  return `📈 <b>Últimas ${itens.length} receitas • ${tituloEscopo}</b>\n<i>(recebidas até hoje, ${formatarDataCurtaBR(
+    hojeIso
+  )})</i>\n\n${linhas.join('\n')}\n\n<b>Total listado:</b> + ${formatarMoedaBR(
     normalizarMoeda(soma)
   )}`
 }
@@ -641,6 +719,19 @@ export async function POST(request: NextRequest) {
         limit: intent.limit,
       })
       await enviarMensagemTelegram({ chatId, text: listaCompras })
+      return NextResponse.json({ ok: true })
+    }
+
+    if (intent.action === 'recent_incomes') {
+      const listaReceitas = await montarUltimasReceitas({
+        admin,
+        userId,
+        contas,
+        hojeIso,
+        accountName: intent.account_name,
+        limit: intent.limit,
+      })
+      await enviarMensagemTelegram({ chatId, text: listaReceitas })
       return NextResponse.json({ ok: true })
     }
 

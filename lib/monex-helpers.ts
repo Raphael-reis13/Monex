@@ -648,6 +648,45 @@ export function selecionarUltimasComprasCartao(params: {
   return candidatas.slice(0, limiteSeguro)
 }
 
+/**
+ * Seleciona as últimas X receitas/recebimentos efetivados até hoje (`hojeIso`),
+ * de hoje para trás (ignorando valores futuros ou ainda "a receber").
+ * Opcionalmente filtra por uma conta específica (`accountId`).
+ */
+export function selecionarUltimasReceitas(params: {
+  transactions: DbTransaction[]
+  hojeIso: string
+  accountId?: string | null
+  limit?: number
+}): DbTransaction[] {
+  const { transactions, hojeIso, accountId = null, limit = 10 } = params
+  const limiteSeguro = Math.min(30, Math.max(1, Math.round(limit || 10)))
+
+  const candidatas = transactions.filter((tx) => {
+    if (!isStatusEfetivado(tx.status)) return false
+    const ehReceita =
+      tx.kind === 'receita' ||
+      tx.kind === 'reembolso_terceiro' ||
+      tx.kind === 'rendimento_reserva' ||
+      (tx.kind === 'ajuste_saldo' && tx.status === 'recebido')
+    if (!ehReceita) return false
+    if (accountId && tx.account_id !== accountId) return false
+    const dataRef = tx.paid_date || tx.date
+    return dataRef <= hojeIso
+  })
+
+  candidatas.sort((a, b) => {
+    const da = a.paid_date || a.date || ''
+    const db = b.paid_date || b.date || ''
+    const cmpData = db.localeCompare(da)
+    if (cmpData !== 0) return cmpData
+    return (b.created_at || '').localeCompare(a.created_at || '')
+  })
+
+  return candidatas.slice(0, limiteSeguro)
+}
+
+
 
 
 

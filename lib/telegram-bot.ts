@@ -5,6 +5,7 @@ export type BotIntentAction =
   | 'balance_summary'
   | 'reserves_summary'
   | 'recent_card_purchases'
+  | 'recent_incomes'
   | 'undo_last'
   | 'help'
   | 'clarify'
@@ -314,7 +315,7 @@ Categorias de receita do usuário: ${listaCatsReceita}
 
 Regras obrigatórias:
 1. Retorne EXATAMENTE um JSON com os campos:
-   - "action": "create_transaction" | "balance_summary" | "reserves_summary" | "recent_card_purchases" | "undo_last" | "help" | "clarify"
+   - "action": "create_transaction" | "balance_summary" | "reserves_summary" | "recent_card_purchases" | "recent_incomes" | "undo_last" | "help" | "clarify"
    - Se action === "recent_card_purchases" (quando o usuário pedir as últimas X compras / movimentações no cartão de crédito, ex: "me mande as últimas 10 compras no C6", "últimas 15 compras gerais no cartão", "últimas 10 compras no cartão"):
      - "limit": inteiro entre 1 e 30 com a quantidade pedida (padrão 10 se não informar número)
      - "card_scope":
@@ -322,6 +323,9 @@ Regras obrigatórias:
        - "all" se o usuário pediu "geral", "todos", "todos os cartões" ou "em todos"
        - "unspecified" se o usuário NÃO disse qual cartão e NÃO pediu geral (ex: "me mande as últimas 10 compras no cartão")
      - "card_name": nome exato do cartão da lista acima (se card_scope === "specific") ou null
+   - Se action === "recent_incomes" (quando o usuário pedir as últimas X receitas / recebimentos / entradas, ex: "me mande as últimas 10 receitas", "últimos 5 recebimentos", "últimas receitas no C6"):
+     - "limit": inteiro entre 1 e 30 com a quantidade pedida (padrão 10 se não informar número)
+     - "account_name": nome exato da conta da lista acima se o usuário especificou uma conta (ex: "no C6"), ou null para listar de todas as contas
    - Se action === "create_transaction":
      - "kind": "despesa" | "receita" | "transferencia" | "aporte_reserva" | "resgate_reserva"
      - "payment_method": "credito" | "debito" | "pix" | "boleto" | "dinheiro" | "transferencia"

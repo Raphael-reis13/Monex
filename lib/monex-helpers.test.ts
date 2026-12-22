@@ -23,6 +23,7 @@ import {
   ordenarTransacoesFatura,
   parseValorBR,
   selecionarUltimasComprasCartao,
+  selecionarUltimasReceitas,
 } from './monex-helpers'
 
 function criarConta(overrides: Partial<DbAccount> = {}): DbAccount {
@@ -785,5 +786,76 @@ describe('Monex — Reservas & Fórmula do Orçamento Mensal', () => {
       limit: 3,
     })
     expect(ultimasGeral.map((i) => i.tx.id)).toEqual(['tx-hoje-c6', 'tx-ontem-nu', 'tx-d15-c6'])
+  })
+
+  it('seleciona últimas X receitas efetivadas até hoje (ignorando a_receber e futuras)', () => {
+    const hoje = '2026-12-22'
+    const txs = [
+      criarTx({
+        id: 'rec-futura',
+        kind: 'receita',
+        description: 'Bônus futuro',
+        amount: 500,
+        status: 'recebido',
+        date: '2026-12-25',
+        account_id: 'acc-c6',
+      }),
+      criarTx({
+        id: 'rec-pendente',
+        kind: 'receita',
+        description: 'Freela a receber',
+        amount: 400,
+        status: 'a_receber',
+        date: '2026-12-20',
+        account_id: 'acc-c6',
+      }),
+      criarTx({
+        id: 'rec-hoje',
+        kind: 'receita',
+        description: 'Freela pago',
+        amount: 300,
+        status: 'recebido',
+        date: '2026-12-22',
+        account_id: 'acc-nu',
+      }),
+      criarTx({
+        id: 'rec-reemb',
+        kind: 'reembolso_terceiro',
+        description: 'Reembolso Vitor',
+        amount: 50,
+        status: 'recebido',
+        date: '2026-12-18',
+        account_id: 'acc-c6',
+      }),
+      criarTx({
+        id: 'rec-sal',
+        kind: 'receita',
+        description: 'Salário',
+        amount: 4000,
+        status: 'recebido',
+        date: '2026-12-05',
+        account_id: 'acc-c6',
+      }),
+      criarTx({
+        id: 'desp-ignorar',
+        kind: 'despesa',
+        description: 'Almoço',
+        amount: 40,
+        status: 'pago',
+        date: '2026-12-22',
+        account_id: 'acc-c6',
+      }),
+    ]
+
+    const todas = selecionarUltimasReceitas({ transactions: txs, hojeIso: hoje, limit: 10 })
+    expect(todas.map((t) => t.id)).toEqual(['rec-hoje', 'rec-reemb', 'rec-sal'])
+
+    const soC6 = selecionarUltimasReceitas({
+      transactions: txs,
+      hojeIso: hoje,
+      accountId: 'acc-c6',
+      limit: 10,
+    })
+    expect(soC6.map((t) => t.id)).toEqual(['rec-reemb', 'rec-sal'])
   })
 })
