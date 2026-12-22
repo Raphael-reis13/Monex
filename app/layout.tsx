@@ -13,9 +13,16 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Monex — Controle Financeiro Pessoal",
+  title: "Monex | Controle Financeiro",
   description:
     "Sistema completo de finanças pessoais com fluxo de caixa, contas, cartões de crédito, orçamento anual, reservas e planejamento.",
+  icons: {
+    icon: [
+      { url: "/monex-favicon.svg", type: "image/svg+xml" },
+      { url: "/monex-favicon.png", type: "image/png" },
+    ],
+    apple: "/monex-favicon.png",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

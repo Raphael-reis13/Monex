@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Image from 'next/image'
 import { useRouter } from 'next/navigation'
 import { AlertCircle, ArrowRight, CheckCircle2, Eye, EyeOff, Lock, Mail, Sparkles, User, UserPlus } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from '@/lib/supabase'
@@ -145,9 +146,16 @@ export default function LoginPage() {
       <div className="w-full max-w-md bg-[#111827] border border-gray-800 rounded-3xl p-8 shadow-2xl">
         {/* Marca & Cabeçalho */}
         <div className="mb-6 text-center">
-          <span className="inline-block text-[11px] font-bold tracking-[0.22em] text-blue-400 uppercase mb-2">
-            MONEX
-          </span>
+          <div className="flex justify-center mb-3">
+            <Image
+              src="/monex-logo.svg"
+              alt="Monex"
+              width={170}
+              height={62}
+              priority
+              className="h-11 w-auto"
+            />
+          </div>
           <h1 className="text-2xl font-bold text-white tracking-wide">
             {modo === 'entrar' ? 'Bem-vindo de volta' : 'Crie sua conta'}
           </h1>

@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import Image from 'next/image'
 import { useRouter, usePathname } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { disableDemoMode, isDemoMode, resetDemoData } from '@/lib/demo-store'
@@ -271,8 +272,16 @@ export default function Sidebar() {
          ===================================================================== */}
       <header className="lg:hidden sticky top-0 z-30 bg-[#0b0f19]/95 backdrop-blur-md border-b border-gray-800/80 px-4 py-2.5 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <a href="/dashboard" className="text-lg font-bold tracking-wider text-white">
-            MONEX
+          <a href="/dashboard" className="flex items-center gap-2">
+            <Image
+              src="/monex-mark.svg"
+              alt="Monex"
+              width={28}
+              height={26}
+              priority
+              className="shrink-0"
+            />
+            <span className="text-lg font-bold tracking-wider text-white">MONEX</span>
           </a>
           {modoDemo && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
@@ -308,10 +317,20 @@ export default function Sidebar() {
          ===================================================================== */}
       <aside className="hidden lg:flex w-64 bg-[#111827] border border-gray-800/80 rounded-3xl m-4 flex-col justify-between p-6 shadow-2xl shrink-0">
         <div>
-          <div className="mb-6">
-            <h2 className="text-xl font-bold tracking-wider text-white">MONEX</h2>
-            <p className="text-xs text-gray-500 mt-0.5">Finanças pessoais</p>
-          </div>
+          <a href="/dashboard" className="mb-6 flex items-center gap-3 group">
+            <Image
+              src="/monex-mark.svg"
+              alt="Logo Monex"
+              width={36}
+              height={33}
+              priority
+              className="shrink-0 transition-transform group-hover:scale-105"
+            />
+            <div>
+              <h2 className="text-xl font-bold tracking-wider text-white leading-tight">MONEX</h2>
+              <p className="text-xs text-gray-500 mt-0.5">Finanças pessoais</p>
+            </div>
+          </a>
 
           {modoDemo && (
             <div className="mb-5 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl p-3 space-y-2">

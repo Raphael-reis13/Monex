@@ -1,4 +1,8 @@
-# Monex — Controle Financeiro Pessoal
+<p align="center">
+  <img src="public/monex-favicon.svg" alt="Logo Monex" width="76" />
+</p>
+
+<h1 align="center">Monex — Controle Financeiro Pessoal</h1>
 
 > Aplicação web full-stack para gestão financeira pessoal, construída com **Next.js (App Router)**, **React 19**, **TypeScript**, **Tailwind CSS v4** e **Supabase (PostgreSQL + Auth + Row Level Security)**.
 
