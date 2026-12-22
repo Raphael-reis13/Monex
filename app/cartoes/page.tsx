@@ -20,12 +20,15 @@ import {
   formatarMoedaBR,
   getDatasFatura,
   getHojeISO,
+  isParcelaAnteriorCartao,
+  ordenarTransacoesFatura,
   parseValorBR,
 } from '@/lib/monex-helpers'
 import {
   AlertCircle,
   AlertTriangle,
   Archive,
+  ArrowUpDown,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
@@ -114,6 +117,7 @@ export default function CartoesPage() {
   const [categorias, setCategorias] = useState<DbBudgetCategory[]>([])
 
   const [cartaoSelecionadoId, setCartaoSelecionadoId] = useState<string>('geral')
+  const [ordemFatura, setOrdemFatura] = useState<'asc' | 'desc'>('asc')
 
   // Menus & dropdowns customizados
   const [isMenuCartaoOpen, setIsMenuCartaoOpen] = useState<string | null>(null)
@@ -173,15 +177,18 @@ export default function CartoesPage() {
 
   // Inicializa data real somente no cliente
   useEffect(() => {
-    const agora = new Date()
-    const iso = getHojeISO()
-    setHojeIso(iso)
-    setMesCorrenteReal(agora.getMonth())
-    setAnoCorrenteReal(agora.getFullYear())
-    setMesSelecionado(agora.getMonth())
-    setAnoSelecionado(agora.getFullYear())
-    setPagarData(iso)
-    setCreditoData(iso)
+    const timer = window.setTimeout(() => {
+      const agora = new Date()
+      const iso = getHojeISO()
+      setHojeIso(iso)
+      setMesCorrenteReal(agora.getMonth())
+      setAnoCorrenteReal(agora.getFullYear())
+      setMesSelecionado(agora.getMonth())
+      setAnoSelecionado(agora.getFullYear())
+      setPagarData(iso)
+      setCreditoData(iso)
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [])
 
   useEffect(() => {
@@ -272,7 +279,10 @@ export default function CartoesPage() {
   }, [])
 
   useEffect(() => {
-    carregarDados()
+    const timer = window.setTimeout(() => {
+      void carregarDados()
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [carregarDados])
 
   useEffect(() => {
@@ -510,7 +520,7 @@ export default function CartoesPage() {
     if (cartaoAtivoInfo) {
       return {
         titulo: cartaoAtivoInfo.card.name,
-        txs: cartaoAtivoInfo.resumo.txsFatura,
+        txs: ordenarTransacoesFatura(cartaoAtivoInfo.resumo.txsFatura, ordemFatura),
         compras: cartaoAtivoInfo.resumo.compras,
         adiantamentos: cartaoAtivoInfo.resumo.adiantamentos,
         faturaAtual: cartaoAtivoInfo.resumo.faturaAtual,
@@ -524,7 +534,10 @@ export default function CartoesPage() {
       }
     }
 
-    const txs = cartoesComResumo.flatMap((c) => c.resumo.txsFatura)
+    const txs = ordenarTransacoesFatura(
+      cartoesComResumo.flatMap((c) => c.resumo.txsFatura),
+      ordemFatura
+    )
     const compras = cartoesComResumo.reduce((acc, c) => acc + c.resumo.compras, 0)
     const adiantamentos = cartoesComResumo.reduce((acc, c) => acc + c.resumo.adiantamentos, 0)
     const faturaAtual = cartoesComResumo.reduce((acc, c) => acc + c.resumo.faturaAtual, 0)
@@ -556,7 +569,7 @@ export default function CartoesPage() {
       datas: null,
       estaPagaTotalmente: false,
     }
-  }, [cartaoAtivoInfo, cartoesComResumo])
+  }, [cartaoAtivoInfo, cartoesComResumo, ordemFatura])
 
   const proximasFaturas = useMemo(() => {
     return [1, 2, 3].map((delta) => {
@@ -1285,12 +1298,26 @@ export default function CartoesPage() {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 mb-3 flex-1 min-h-0">
             {/* Compras da Fatura */}
             <div className="lg:col-span-2 bg-[#111827] border border-gray-800/80 p-4 rounded-2xl flex flex-col h-full min-h-0">
-              <h3 className="text-sm font-semibold mb-0.5 shrink-0">
-                Compras da fatura • {painelAtual.titulo}
-              </h3>
-              <p className="text-[11px] text-gray-400 mb-3 shrink-0">
-                Trocar o cartão acima atualiza todos os painéis desta área. Passe o mouse em uma linha para mover de fatura manualmente.
-              </p>
+              <div className="flex flex-wrap items-start justify-between gap-2 mb-3 shrink-0">
+                <div>
+                  <h3 className="text-sm font-semibold mb-0.5">
+                    Compras da fatura • {painelAtual.titulo}
+                  </h3>
+                  <p className="text-[11px] text-gray-400">
+                    Parcelas de meses anteriores no início, seguidas pelas compras do ciclo. Passe o mouse em uma linha para mover de fatura.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setOrdemFatura((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                  className="px-2.5 py-1.5 rounded-xl bg-[#1f2937]/80 hover:bg-gray-700 border border-gray-700/80 text-[11px] font-medium text-gray-200 hover:text-white flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  title="Inverter ordem da fatura"
+                >
+                  <ArrowUpDown className="w-3 h-3 text-blue-400" />
+                  {ordemFatura === 'asc' ? 'Parcelas + Crescente ↑' : 'Mais recentes ↓'}
+                </button>
+              </div>
 
               <div className="flex-1 overflow-y-auto pr-1 min-h-0 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-gray-700 [&::-webkit-scrollbar-thumb]:rounded-full">
                 {loading ? (
@@ -1321,7 +1348,19 @@ export default function CartoesPage() {
                   <table className="w-full text-left border-collapse">
                     <thead className="sticky top-0 bg-[#111827] z-10 border-b border-gray-800">
                       <tr className="text-[10px] font-medium text-gray-400 uppercase tracking-wider">
-                        <th className="py-2 px-3">Data</th>
+                        <th className="py-2 px-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOrdemFatura((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+                            }
+                            className="flex items-center gap-1 hover:text-white cursor-pointer"
+                            title="Inverter ordem das datas"
+                          >
+                            Data
+                            <ArrowUpDown className="w-3 h-3 text-blue-400" />
+                          </button>
+                        </th>
                         <th className="py-2 px-3">Descrição</th>
                         <th className="py-2 px-3">Tipo</th>
                         <th className="py-2 px-3">Parcela</th>
@@ -1332,6 +1371,7 @@ export default function CartoesPage() {
                     <tbody className="divide-y divide-gray-800/50 text-xs">
                       {painelAtual.txs.map((tx) => {
                         const isCredito = tx.kind === 'credito_fatura'
+                        const ehParcelaAnterior = isParcelaAnteriorCartao(tx)
                         const parcelaLabel =
                           tx.installment_total && tx.installment_total > 1
                             ? `${tx.installment_number ?? 1}/${tx.installment_total}`
@@ -1342,8 +1382,16 @@ export default function CartoesPage() {
                             key={tx.id}
                             className="hover:bg-gray-800/40 transition-colors group"
                           >
-                            <td className="py-2.5 px-3 text-gray-400 tabular-nums">
+                            <td className="py-2.5 px-3 text-gray-400 tabular-nums whitespace-nowrap">
                               {formatarDataCurtaBR(tx.date)}
+                              {ehParcelaAnterior && (
+                                <span
+                                  title="Parcela vinda de compra parcelada anterior (posicionada no início da fatura)"
+                                  className="ml-1.5 text-[9px] font-medium text-sky-400 bg-sky-500/10 border border-sky-500/25 px-1 py-0.5 rounded"
+                                >
+                                  Parc.
+                                </span>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 font-medium text-white">
                               {tx.description}

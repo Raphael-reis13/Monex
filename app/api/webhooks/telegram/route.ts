@@ -5,6 +5,7 @@ import { fetchAllTransactions } from '@/lib/fetch-all-transactions'
 import {
   DbAccount,
   DbBudgetCategory,
+  DbCardInvoice,
   DbCreditCard,
   DbReserve,
   DbTransaction,
@@ -16,8 +17,8 @@ import {
   formatarDataCurtaBR,
   formatarMoedaBR,
   getDatasFatura,
-  montarDataDiaNoMes,
   normalizarMoeda,
+  selecionarUltimasComprasCartao,
 } from '@/lib/monex-helpers'
 import {
   baixarAudioTelegramBase64,
@@ -49,7 +50,11 @@ Mande gastos, receitas, transferências ou reservas em <b>texto ou áudio</b>:
 • /reservas — saldo atual das suas reservas/caixinhas
 • /ultimos — lista os últimos 5 lançamentos feitos por aqui
 • /desfazer — apaga o último lançamento feito por aqui (pode repetir para ir apagando os anteriores)
-• /ajuda — exibe este guia novamente`
+• /ajuda — exibe este guia novamente
+
+<b>Consultas por texto ou áudio:</b>
+• <i>"Me mande as últimas 10 compras no C6"</i>
+• <i>"Últimas 15 compras gerais nos cartões"</i>`
 
 interface TelegramUpdate {
   update_id?: number
@@ -140,6 +145,99 @@ async function montarResumoSaldos(admin: SupabaseClient, userId: string): Promis
 
   return `💰 <b>Saldo real atual</b>\n\n${linhas.join('\n')}\n\n<b>Total geral:</b> ${formatarMoedaBR(
     normalizarMoeda(total)
+  )}`
+}
+
+async function montarUltimasComprasCartao(params: {
+  admin: SupabaseClient
+  userId: string
+  cartoes: DbCreditCard[]
+  hojeIso: string
+  cardScope?: 'specific' | 'all' | 'unspecified' | null
+  cardName?: string | null
+  limit?: number | null
+}): Promise<string> {
+  const { admin, userId, cartoes, hojeIso, cardScope, cardName, limit } = params
+
+  if (cartoes.length === 0) {
+    return 'Você ainda não tem cartões de crédito cadastrados no Monex.'
+  }
+
+  const qtd = Math.min(30, Math.max(1, Math.round(Number(limit) || 10)))
+  const modoGeral = cardScope === 'all'
+  let cartaoAlvo: DbCreditCard | null = null
+
+  if (!modoGeral && cardName) {
+    cartaoAlvo = encontrarPorNomeAproximado(cartoes, cardName)
+  }
+
+  // Se o usuário tem só 1 cartão e não especificou, usa direto o único cartão dele
+  if (!modoGeral && !cartaoAlvo && cartoes.length === 1) {
+    cartaoAlvo = cartoes[0]
+  }
+
+  // Se tem 2+ cartões e não especificou nem pediu "geral", mostra a lista de cartões + instrução clara
+  if (!modoGeral && !cartaoAlvo) {
+    const listaCartoes = cartoes.map((c) => `• <b>${escaparHtmlTelegram(c.name)}</b>`).join('\n')
+    const exemploCard = escaparHtmlTelegram(cartoes[0].name)
+    return `💳 <b>Qual cartão você quer consultar?</b>\n\nSeus cartões ativos:\n${listaCartoes}\n\nEspecifique o cartão ou peça no modo <b>geral</b> (todos juntos), por exemplo:\n• <i>"Últimas ${qtd} compras no ${exemploCard}"</i>\n• <i>"Últimas ${qtd} compras gerais nos cartões"</i>`
+  }
+
+  const [resTx, resFaturas] = await Promise.all([
+    fetchAllTransactions(admin, {
+      inFilter: { column: 'user_id', values: [userId] },
+    }),
+    admin.from('card_invoices').select('*').eq('user_id', userId),
+  ])
+
+  const txs = (resTx.data as DbTransaction[]) ?? []
+  const faturas = (resFaturas.data as DbCardInvoice[]) ?? []
+  const itens = selecionarUltimasComprasCartao({
+    transactions: txs,
+    cards: cartoes,
+    invoices: faturas,
+    hojeIso,
+    cardId: modoGeral ? null : cartaoAlvo?.id ?? null,
+    limit: qtd,
+  })
+
+  const tituloEscopo = modoGeral
+    ? 'Todos os cartões (Geral)'
+    : escaparHtmlTelegram(cartaoAlvo?.name || 'Cartão')
+
+  if (itens.length === 0) {
+    return `💳 Nenhuma compra encontrada até hoje (${formatarDataCurtaBR(
+      hojeIso
+    )}) em <b>${tituloEscopo}</b>.`
+  }
+
+  const mapaCartoes: Record<string, string> = {}
+  cartoes.forEach((c) => {
+    mapaCartoes[c.id] = c.name
+  })
+
+  let soma = 0
+  const linhas = itens.map(({ tx, dataEfetiva, ehParcelaAnterior }, idx) => {
+    soma += Number(tx.amount) || 0
+    const parcStr =
+      tx.installment_total && tx.installment_total > 1
+        ? ` (${tx.installment_number ?? 1}/${tx.installment_total})`
+        : ''
+    const tagCard =
+      modoGeral && tx.card_id && mapaCartoes[tx.card_id]
+        ? ` <i>[${escaparHtmlTelegram(mapaCartoes[tx.card_id])}]</i>`
+        : ''
+    const tagParc = ehParcelaAnterior ? ' <i>(parc. início fatura)</i>' : ''
+
+    return `${idx + 1}. <code>${formatarDataCurtaBR(dataEfetiva)}</code> • <b>${escaparHtmlTelegram(
+      tx.description
+    )}</b>${parcStr} — <b>${formatarMoedaBR(Number(tx.amount))}</b>${tagCard}${tagParc}`
+  })
+
+  return `💳 <b>Últimas ${itens.length} compras • ${tituloEscopo}</b>\n<i>(até hoje, ${formatarDataCurtaBR(
+    hojeIso
+  )})</i>\n\n${linhas.join('\n')}\n\n<b>Total listado:</b> ${formatarMoedaBR(
+    normalizarMoeda(soma)
   )}`
 }
 
@@ -532,6 +630,20 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true })
     }
 
+    if (intent.action === 'recent_card_purchases') {
+      const listaCompras = await montarUltimasComprasCartao({
+        admin,
+        userId,
+        cartoes,
+        hojeIso,
+        cardScope: intent.card_scope,
+        cardName: intent.card_name,
+        limit: intent.limit,
+      })
+      await enviarMensagemTelegram({ chatId, text: listaCompras })
+      return NextResponse.json({ ok: true })
+    }
+
     if (intent.action === 'undo_last') {
       const msgDesf = await desfazerUltimoLancamentoTelegram(admin, userId)
       await enviarMensagemTelegram({ chatId, text: msgDesf })
@@ -642,7 +754,6 @@ export async function POST(request: NextRequest) {
       const valorParcelaBase = normalizarMoeda(valorTotal / numParcelas)
       const terceiroParcelaBase = normalizarMoeda(valorTerceiroTotal / numParcelas)
       const provisaoParcelaBase = normalizarMoeda(valorProvisaoTotal / numParcelas)
-      const diaCompra = Number(dataIso.split('-')[2]) || 1
 
       for (let i = 0; i < numParcelas; i++) {
         const periodo = adicionarMeses(periodoBase.year, periodoBase.month, i)
@@ -669,8 +780,13 @@ export async function POST(request: NextRequest) {
               ? normalizarMoeda(valorProvisaoTotal - provisaoParcelaBase * (numParcelas - 1))
               : provisaoParcelaBase
             : 0
-        const dataParcela =
-          i === 0 ? dataIso : montarDataDiaNoMes(periodo.year, periodo.month, diaCompra)
+        const datasCicloParcela = getDatasFatura(
+          periodo.year,
+          periodo.month,
+          cartao.closing_day,
+          cartao.due_day
+        )
+        const dataParcela = i === 0 ? dataIso : datasCicloParcela.aberturaIso
 
         const { data: txCriada, error: errIns } = await admin
           .from('transactions')

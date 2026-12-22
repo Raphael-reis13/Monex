@@ -4,6 +4,7 @@ export type BotIntentAction =
   | 'create_transaction'
   | 'balance_summary'
   | 'reserves_summary'
+  | 'recent_card_purchases'
   | 'undo_last'
   | 'help'
   | 'clarify'
@@ -22,6 +23,9 @@ export interface ParsedBotIntent {
   category_name?: string | null
   installments?: number
   already_paid?: boolean
+  // Opcionais para consulta de últimas compras no cartão (action === "recent_card_purchases")
+  limit?: number | null
+  card_scope?: 'specific' | 'all' | 'unspecified' | null
   // Opcionais para compras no cartão de crédito (divisão com terceiro e/ou abatimento por provisão)
   third_party_amount?: number | null
   third_party_name?: string | null
@@ -310,7 +314,14 @@ Categorias de receita do usuário: ${listaCatsReceita}
 
 Regras obrigatórias:
 1. Retorne EXATAMENTE um JSON com os campos:
-   - "action": "create_transaction" | "balance_summary" | "reserves_summary" | "undo_last" | "help" | "clarify"
+   - "action": "create_transaction" | "balance_summary" | "reserves_summary" | "recent_card_purchases" | "undo_last" | "help" | "clarify"
+   - Se action === "recent_card_purchases" (quando o usuário pedir as últimas X compras / movimentações no cartão de crédito, ex: "me mande as últimas 10 compras no C6", "últimas 15 compras gerais no cartão", "últimas 10 compras no cartão"):
+     - "limit": inteiro entre 1 e 30 com a quantidade pedida (padrão 10 se não informar número)
+     - "card_scope":
+       - "specific" se o usuário mencionou o nome de um cartão específico (ex: "no C6", "no Nubank")
+       - "all" se o usuário pediu "geral", "todos", "todos os cartões" ou "em todos"
+       - "unspecified" se o usuário NÃO disse qual cartão e NÃO pediu geral (ex: "me mande as últimas 10 compras no cartão")
+     - "card_name": nome exato do cartão da lista acima (se card_scope === "specific") ou null
    - Se action === "create_transaction":
      - "kind": "despesa" | "receita" | "transferencia" | "aporte_reserva" | "resgate_reserva"
      - "payment_method": "credito" | "debito" | "pix" | "boleto" | "dinheiro" | "transferencia"

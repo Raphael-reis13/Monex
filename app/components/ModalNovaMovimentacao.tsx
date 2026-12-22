@@ -735,14 +735,15 @@ export default function ModalNovaMovimentacao({ isOpen, onClose, onSuccess }: Mo
                 : provisaoParcelaBase
               : 0
 
-          const dataParcela =
-            i === 0
-              ? data
-              : montarDataDiaNoMes(
-                  periodo.year,
-                  periodo.month,
-                  Number(data.split('-')[2]) || 1
-                )
+          // Parcela 1/N fica na data real da compra; parcelas 2/N+ ficam na abertura da fatura
+          // (primeiro dia após virar o ciclo do cartão, igual ao extrato bancário)
+          const datasCicloParcela = getDatasFatura(
+            periodo.year,
+            periodo.month,
+            cartaoSelecionadoObj.closing_day,
+            cartaoSelecionadoObj.due_day
+          )
+          const dataParcela = i === 0 ? data : datasCicloParcela.aberturaIso
 
           const { data: txCriada, error: errTx } = await supabase
             .from('transactions')

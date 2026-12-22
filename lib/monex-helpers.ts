@@ -532,5 +532,123 @@ export function calcularLimiteDisponivelCartao(
   return Math.max(0, Number((Number(card.credit_limit) - Math.max(0, comprometido)).toFixed(2)))
 }
 
+/**
+ * Identifica parcelas vindas de meses anteriores (2/N, 3/N...) de compras parceladas no cartão.
+ * Assinaturas recorrentes (`recurring_rule_id`) e a 1ª parcela (1/N) ficam na data real delas.
+ */
+export function isParcelaAnteriorCartao(tx: DbTransaction): boolean {
+  return (
+    tx.payment_method === 'credito' &&
+    tx.kind === 'despesa' &&
+    !tx.recurring_rule_id &&
+    Number(tx.installment_total || 0) > 1 &&
+    Number(tx.installment_number || 0) > 1
+  )
+}
+
+/**
+ * Ordena compras de fatura / visão Cartões igual ao extrato do banco:
+ * - Ordem crescente (`asc`, padrão): parcelas vindas de meses anteriores (2/N, 3/N...)
+ *   ficam agrupadas no início da lista, seguidas pelas compras do mês em ordem crescente
+ *   (dia 1, dia 2, dia 3...).
+ * - Ordem decrescente (`desc`, invertida): compras mais recentes primeiro e parcelas no final.
+ */
+export function ordenarTransacoesFatura(
+  txs: DbTransaction[],
+  ordem: 'asc' | 'desc' = 'asc'
+): DbTransaction[] {
+  const parcelasAnteriores = txs
+    .filter((tx) => isParcelaAnteriorCartao(tx))
+    .sort((a, b) => {
+      const cmpDesc = a.description.localeCompare(b.description, 'pt-BR')
+      if (cmpDesc !== 0) return cmpDesc
+      return (a.date || '').localeCompare(b.date || '')
+    })
+
+  const normais = txs
+    .filter((tx) => !isParcelaAnteriorCartao(tx))
+    .sort((a, b) => {
+      const cmpDate = (a.date || '').localeCompare(b.date || '')
+      if (cmpDate !== 0) return ordem === 'asc' ? cmpDate : -cmpDate
+      const cmpCreated = (a.created_at || '').localeCompare(b.created_at || '')
+      return ordem === 'asc' ? cmpCreated : -cmpCreated
+    })
+
+  return ordem === 'asc'
+    ? [...parcelasAnteriores, ...normais]
+    : [...normais, ...parcelasAnteriores]
+}
+
+/**
+ * Seleciona as últimas X compras no cartão de crédito de hoje (`hojeIso`) para trás:
+ * - Ignora lançamentos futuros (`date > hojeIso`, como assinaturas recorrentes de amanhã ou parcelas futuras).
+ * - Considera parcelas 2/N+ posicionadas na data de abertura da fatura do ciclo (`aberturaIso`),
+ *   assim elas só aparecem quando não houver compras mais recentes preenchendo o limite X.
+ * - Suporta um cartão específico (`cardId`) ou todos os cartões juntos (`cardId = null`, modo geral).
+ */
+export function selecionarUltimasComprasCartao(params: {
+  transactions: DbTransaction[]
+  cards: DbCreditCard[]
+  invoices?: DbCardInvoice[]
+  hojeIso: string
+  cardId?: string | null
+  limit?: number
+}): Array<{ tx: DbTransaction; dataEfetiva: string; ehParcelaAnterior: boolean }> {
+  const { transactions, cards, invoices = [], hojeIso, cardId = null, limit = 10 } = params
+  const limiteSeguro = Math.min(30, Math.max(1, Math.round(limit || 10)))
+
+  const mapaCartoes: Record<string, DbCreditCard> = {}
+  cards.forEach((c) => {
+    mapaCartoes[c.id] = c
+  })
+
+  const mapaFaturas: Record<string, DbCardInvoice> = {}
+  invoices.forEach((f) => {
+    mapaFaturas[f.id] = f
+  })
+
+  const candidatas: Array<{
+    tx: DbTransaction
+    dataEfetiva: string
+    ehParcelaAnterior: boolean
+  }> = []
+
+  for (const tx of transactions) {
+    if (tx.kind !== 'despesa' || tx.payment_method !== 'credito' || !tx.card_id) continue
+    if (cardId && tx.card_id !== cardId) continue
+
+    const card = mapaCartoes[tx.card_id]
+    if (!card) continue
+
+    const ehParcelaAnterior = isParcelaAnteriorCartao(tx)
+    let dataEfetiva = tx.date
+
+    if (ehParcelaAnterior) {
+      const inv = tx.invoice_id ? mapaFaturas[tx.invoice_id] : undefined
+      const per = inv
+        ? { year: inv.reference_year, month: inv.reference_month }
+        : calcularPeriodoFatura(tx.date, card.closing_day)
+      dataEfetiva = getDatasFatura(per.year, per.month, card.closing_day, card.due_day).aberturaIso
+    }
+
+    if (dataEfetiva > hojeIso) continue
+
+    candidatas.push({ tx, dataEfetiva, ehParcelaAnterior })
+  }
+
+  candidatas.sort((a, b) => {
+    const cmpData = b.dataEfetiva.localeCompare(a.dataEfetiva)
+    if (cmpData !== 0) return cmpData
+    if (a.ehParcelaAnterior !== b.ehParcelaAnterior) {
+      return a.ehParcelaAnterior ? 1 : -1
+    }
+    return (b.tx.created_at || '').localeCompare(a.tx.created_at || '')
+  })
+
+  return candidatas.slice(0, limiteSeguro)
+}
+
+
+
 
 

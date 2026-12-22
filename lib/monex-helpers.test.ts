@@ -16,10 +16,13 @@ import {
   formatarMoedaBR,
   getDatasFatura,
   getUltimoDiaMesISO,
+  isParcelaAnteriorCartao,
   isResgateCoberturaFatura,
   montarDataDiaNoMes,
   normalizarMoeda,
+  ordenarTransacoesFatura,
   parseValorBR,
+  selecionarUltimasComprasCartao,
 } from './monex-helpers'
 
 function criarConta(overrides: Partial<DbAccount> = {}): DbAccount {
@@ -645,5 +648,142 @@ describe('Monex — Reservas & Fórmula do Orçamento Mensal', () => {
     expect(Object.is(normalizarMoeda(-1.4210854715202004e-14), 0)).toBe(true)
     expect(formatarMoedaBR(-1.4210854715202004e-14)).not.toContain('-')
     expect(formatarMoedaBR(-0)).not.toContain('-')
+  })
+
+  it('ordena faturas com parcelas 2/N+ no início e compras/recorrentes em ordem crescente (ou invertida)', () => {
+    const compraDia05 = criarTx({
+      id: 'tx-d05',
+      description: 'Padaria',
+      payment_method: 'credito',
+      date: '2026-12-05',
+      installment_number: null,
+      installment_total: null,
+    })
+    const compraDia02 = criarTx({
+      id: 'tx-d02',
+      description: 'Uber',
+      payment_method: 'credito',
+      date: '2026-12-02',
+      installment_number: 1,
+      installment_total: 3,
+    })
+    const assinaturaDia15 = criarTx({
+      id: 'tx-rec',
+      description: 'Netflix',
+      payment_method: 'credito',
+      date: '2026-12-15',
+      recurring_rule_id: 'rule-1',
+      installment_number: 2,
+      installment_total: 24,
+    })
+    const parcelaAntigaDia18 = criarTx({
+      id: 'tx-parc2',
+      description: 'Notebook',
+      payment_method: 'credito',
+      date: '2026-12-18',
+      installment_number: 3,
+      installment_total: 10,
+    })
+
+    expect(isParcelaAnteriorCartao(parcelaAntigaDia18)).toBe(true)
+    expect(isParcelaAnteriorCartao(compraDia02)).toBe(false) // 1/3 fica na data real
+    expect(isParcelaAnteriorCartao(assinaturaDia15)).toBe(false) // recorrente fica na data real
+
+    // Ordem crescente (padrão extrato do banco): parcela 3/10 primeiro, depois dia 02 -> dia 05 -> dia 15
+    const asc = ordenarTransacoesFatura(
+      [compraDia05, assinaturaDia15, parcelaAntigaDia18, compraDia02],
+      'asc'
+    )
+    expect(asc.map((t) => t.id)).toEqual(['tx-parc2', 'tx-d02', 'tx-d05', 'tx-rec'])
+
+    // Ordem invertida (desc): dia 15 -> dia 05 -> dia 02 -> parcela no final
+    const desc = ordenarTransacoesFatura(
+      [compraDia05, assinaturaDia15, parcelaAntigaDia18, compraDia02],
+      'desc'
+    )
+    expect(desc.map((t) => t.id)).toEqual(['tx-rec', 'tx-d05', 'tx-d02', 'tx-parc2'])
+  })
+
+  it('seleciona últimas X compras no cartão até hoje (ignorando futuras e deixando parcelas 2/N+ no início do ciclo)', () => {
+    const c6 = criarCartao({ id: 'card-c6', name: 'C6', closing_day: 4, due_day: 10 })
+    const nubank = criarCartao({ id: 'card-nu', name: 'Nubank', closing_day: 1, due_day: 8 })
+    const hoje = '2026-12-22'
+
+    const txs = [
+      // Assinatura de AMANHÃ (23/12) -> NÃO deve aparecer!
+      criarTx({
+        id: 'tx-amanha',
+        description: 'Spotify',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        date: '2026-12-23',
+        recurring_rule_id: 'rule-spot',
+      }),
+      // Compra de HOJE (22/12) no C6
+      criarTx({
+        id: 'tx-hoje-c6',
+        description: 'Almoço',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        date: '2026-12-22',
+      }),
+      // Compra de ONTEM (21/12) no Nubank
+      criarTx({
+        id: 'tx-ontem-nu',
+        description: 'Farmácia',
+        payment_method: 'credito',
+        card_id: 'card-nu',
+        date: '2026-12-21',
+      }),
+      // Compra dia 15/12 no C6
+      criarTx({
+        id: 'tx-d15-c6',
+        description: 'Mercado',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        date: '2026-12-15',
+      }),
+      // Parcela antiga 3/10 (mesmo gravada antes no dia 19/12, vale pela abertura da fatura = 04/12!)
+      criarTx({
+        id: 'tx-parc-c6',
+        description: 'Notebook',
+        payment_method: 'credito',
+        card_id: 'card-c6',
+        date: '2026-12-19',
+        installment_number: 3,
+        installment_total: 10,
+      }),
+    ]
+
+    // 1. Filtrando só C6 com limite 2 -> traz hoje (22/12) e dia 15 (NÃO traz parcela nem amanhã!)
+    const ultimas2C6 = selecionarUltimasComprasCartao({
+      transactions: txs,
+      cards: [c6, nubank],
+      hojeIso: hoje,
+      cardId: 'card-c6',
+      limit: 2,
+    })
+    expect(ultimas2C6.map((i) => i.tx.id)).toEqual(['tx-hoje-c6', 'tx-d15-c6'])
+
+    // 2. Com limite 3 no C6 -> agora sim entra a parcela 3/10 (data efetiva 04/12), e continua sem amanhã
+    const ultimas3C6 = selecionarUltimasComprasCartao({
+      transactions: txs,
+      cards: [c6, nubank],
+      hojeIso: hoje,
+      cardId: 'card-c6',
+      limit: 3,
+    })
+    expect(ultimas3C6.map((i) => i.tx.id)).toEqual(['tx-hoje-c6', 'tx-d15-c6', 'tx-parc-c6'])
+    expect(ultimas3C6[2].dataEfetiva).toBe('2026-12-04')
+
+    // 3. Modo geral (cardId = null) -> junta C6 e Nubank em ordem decrescente de hoje para trás
+    const ultimasGeral = selecionarUltimasComprasCartao({
+      transactions: txs,
+      cards: [c6, nubank],
+      hojeIso: hoje,
+      cardId: null,
+      limit: 3,
+    })
+    expect(ultimasGeral.map((i) => i.tx.id)).toEqual(['tx-hoje-c6', 'tx-ontem-nu', 'tx-d15-c6'])
   })
 })

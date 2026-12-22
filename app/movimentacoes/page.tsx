@@ -21,12 +21,15 @@ import {
   formatarMoedaBR,
   getDatasFatura,
   getHojeISO,
+  isParcelaAnteriorCartao,
   isStatusEfetivado,
+  ordenarTransacoesFatura,
   parseValorBR,
 } from '@/lib/monex-helpers'
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUpDown,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -137,6 +140,7 @@ export default function MovimentacoesPage() {
   const [filtrosCategoriaIds, setFiltrosCategoriaIds] = useState<string[]>([])
   const [filtrosContaCartao, setFiltrosContaCartao] = useState<string[]>([])
   const [filtrosStatus, setFiltrosStatus] = useState<('na_fatura' | TransactionStatus)[]>([])
+  const [ordemData, setOrdemData] = useState<'asc' | 'desc'>('asc')
 
   // Paginação real
   const [linhasPorPagina, setLinhasPorPagina] = useState(10)
@@ -421,7 +425,7 @@ export default function MovimentacoesPage() {
 
   const transacoesFiltradas = useMemo(() => {
     const termo = busca.trim().toLowerCase()
-    return transacoesPeriodo.filter((tx) => {
+    const filtradas = transacoesPeriodo.filter((tx) => {
       const ehCompraCredito = tx.payment_method === 'credito' && tx.kind === 'despesa'
 
       if (filtroAba === 'Receitas') {
@@ -494,6 +498,9 @@ export default function MovimentacoesPage() {
 
       return true
     })
+
+    // Padrão global em Movimentações: parcelas 2/N+ de cartão no início do mês e restante em ordem crescente (ou invertida)
+    return ordenarTransacoesFatura(filtradas, ordemData)
   }, [
     transacoesPeriodo,
     filtroAba,
@@ -504,6 +511,7 @@ export default function MovimentacoesPage() {
     mapaCategorias,
     mapaContas,
     mapaCartoes,
+    ordemData,
   ])
 
   const totalPaginas = Math.max(1, Math.ceil(transacoesFiltradas.length / linhasPorPagina))
@@ -1217,6 +1225,19 @@ export default function MovimentacoesPage() {
               <button
                 type="button"
                 onClick={() => {
+                  setOrdemData((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+                  setPaginaAtual(1)
+                }}
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium bg-[#1f2937]/60 hover:bg-gray-700 border border-gray-700/60 text-gray-300 hover:text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="Inverter ordem das datas"
+              >
+                <ArrowUpDown className="w-3 h-3 text-blue-400" />
+                {ordemData === 'asc' ? 'Parcelas + Crescente ↑' : 'Mais recentes ↓'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setFiltrarTodosPeriodos((prev) => !prev)
                   setPaginaAtual(1)
                 }}
@@ -1249,7 +1270,20 @@ export default function MovimentacoesPage() {
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 bg-[#111827] z-20 border-b border-gray-800">
                   <tr className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">
-                    <th className="py-2.5 px-4">Data</th>
+                    <th className="py-2.5 px-4">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOrdemData((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+                          setPaginaAtual(1)
+                        }}
+                        className="flex items-center gap-1 hover:text-white cursor-pointer"
+                        title="Inverter ordem das datas"
+                      >
+                        Data
+                        <ArrowUpDown className="w-3 h-3 text-blue-400" />
+                      </button>
+                    </th>
                     <th className="py-2.5 px-4">Descrição</th>
 
                     {/* Filtro Categoria (multi-seleção) */}
@@ -1554,8 +1588,16 @@ export default function MovimentacoesPage() {
                           onClick={() => abrirDetalhesTx(tx)}
                           className="hover:bg-gray-800/40 transition-colors cursor-pointer"
                         >
-                          <td className="py-2.5 px-4 text-gray-400 tabular-nums">
+                          <td className="py-2.5 px-4 text-gray-400 tabular-nums whitespace-nowrap">
                             {formatarDataCurtaBR(tx.date)}
+                            {isParcelaAnteriorCartao(tx) && (
+                              <span
+                                title="Parcela vinda de compra parcelada anterior (posicionada no início do mês)"
+                                className="ml-1.5 text-[9px] font-medium text-sky-400 bg-sky-500/10 border border-sky-500/25 px-1 py-0.5 rounded"
+                              >
+                                Parc.
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-4 font-medium text-white">
                             {tx.description}
