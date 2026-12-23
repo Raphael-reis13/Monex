@@ -34,6 +34,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CreditCard,
   Edit3,
   PiggyBank,
   Plus,
@@ -156,6 +157,8 @@ export default function MovimentacoesPage() {
   const [editData, setEditData] = useState('')
   const [editAccountId, setEditAccountId] = useState('')
   const [editCategoryId, setEditCategoryId] = useState('')
+  const [editTrocarCartao, setEditTrocarCartao] = useState(false)
+  const [editCardId, setEditCardId] = useState('')
   const [escopoAlteracao, setEscopoAlteracao] = useState<'este' | 'proximos'>('este')
   const [isCriandoCategoriaEdit, setIsCriandoCategoriaEdit] = useState(false)
   const [novaCatEditNome, setNovaCatEditNome] = useState('')
@@ -528,6 +531,8 @@ export default function MovimentacoesPage() {
     setEditData(tx.date)
     setEditAccountId(tx.account_id || '')
     setEditCategoryId(tx.category_id || '')
+    setEditTrocarCartao(false)
+    setEditCardId(tx.card_id || '')
     setEscopoAlteracao('este')
     setIsCriandoCategoriaEdit(false)
     setNovaCatEditNome('')
@@ -678,7 +683,17 @@ export default function MovimentacoesPage() {
       payloadComum.provision_source_name = provisaoNomeFinal
     }
 
-    // Descobre quais transações serão afetadas (para sincronizar cobertura vinculada se for cartão)
+    // Verifica se o usuário pediu para trocar o cartão de crédito desta compra (ou recorrência/parcelas)
+    const trocandoCartao =
+      ehCreditoCompra &&
+      editTrocarCartao &&
+      Boolean(editCardId) &&
+      editCardId !== txSelecionada.card_id
+    const cartaoDestinoObj = trocandoCartao
+      ? cartoes.find((c) => c.id === editCardId) ?? null
+      : cartoes.find((c) => c.id === txSelecionada.card_id) ?? null
+
+    // Descobre quais transações serão afetadas
     let afetadas: DbTransaction[] = [txSelecionada]
     if (escopoAlteracao === 'proximos' && txSelecionada.recurring_rule_id) {
       afetadas = transacoes.filter(
@@ -687,6 +702,117 @@ export default function MovimentacoesPage() {
           t.kind === txSelecionada.kind &&
           t.date >= txSelecionada.date
       )
+    } else if (escopoAlteracao === 'proximos' && txSelecionada.installment_group_id) {
+      afetadas = transacoes.filter(
+        (t) =>
+          t.installment_group_id === txSelecionada.installment_group_id &&
+          t.date >= txSelecionada.date
+      )
+    }
+
+    const mapaNovaFaturaPorTxId: Record<string, { invoiceId: string; vencIso: string }> = {}
+
+    if (trocandoCartao && cartaoDestinoObj) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession()
+      if (!session) {
+        setErroGeral('Sessão expirada. Faça login novamente.')
+        setSalvando(false)
+        return
+      }
+
+      // 1. Garante (upsert) cada fatura necessária no novo cartão respeitando seu dia de fechamento
+      const periodosUnicos = new Map<string, { year: number; month: number }>()
+      afetadas.forEach((txAfet) => {
+        const dataRef =
+          txAfet.id === txSelecionada.id && escopoAlteracao === 'este' ? editData : txAfet.date
+        const per = calcularPeriodoFatura(dataRef, cartaoDestinoObj.closing_day)
+        const chave = `${per.year}-${String(per.month).padStart(2, '0')}`
+        if (!periodosUnicos.has(chave)) {
+          periodosUnicos.set(chave, per)
+        }
+      })
+
+      const mapaFaturaPorChave: Record<string, { id: string; due_date: string }> = {}
+      try {
+        await Promise.all(
+          Array.from(periodosUnicos.entries()).map(async ([chave, per]) => {
+            const datasFat = getDatasFatura(
+              per.year,
+              per.month,
+              cartaoDestinoObj.closing_day,
+              cartaoDestinoObj.due_day
+            )
+            const { data: invData, error: errInv } = await supabase!
+              .from('card_invoices')
+              .upsert(
+                {
+                  user_id: session.user.id,
+                  card_id: cartaoDestinoObj.id,
+                  reference_year: per.year,
+                  reference_month: per.month,
+                  closing_date: datasFat.fechamentoIso,
+                  due_date: datasFat.vencimentoIso,
+                  status: 'aberta',
+                },
+                { onConflict: 'card_id,reference_year,reference_month' }
+              )
+              .select('id, due_date')
+              .single()
+
+            if (errInv || !invData) {
+              throw new Error(errInv?.message || 'Falha ao localizar/criar fatura no cartão destino.')
+            }
+            mapaFaturaPorChave[chave] = {
+              id: invData.id as string,
+              due_date: (invData.due_date as string) || datasFat.vencimentoIso,
+            }
+          })
+        )
+      } catch (err) {
+        setErroGeral(
+          'Erro ao preparar faturas no novo cartão: ' +
+            (err instanceof Error ? err.message : 'erro inesperado')
+        )
+        setSalvando(false)
+        return
+      }
+
+      // 2. Atualiza cada lançamento afetado apontando para o novo cartão e sua fatura correta
+      const resultados = await Promise.all(
+        afetadas.map((txAfet) => {
+          const dataRef =
+            txAfet.id === txSelecionada.id && escopoAlteracao === 'este' ? editData : txAfet.date
+          const per = calcularPeriodoFatura(dataRef, cartaoDestinoObj.closing_day)
+          const chave = `${per.year}-${String(per.month).padStart(2, '0')}`
+          const fatDestino = mapaFaturaPorChave[chave]
+          mapaNovaFaturaPorTxId[txAfet.id] = {
+            invoiceId: fatDestino.id,
+            vencIso: fatDestino.due_date,
+          }
+
+          return supabase!
+            .from('transactions')
+            .update({
+              ...payloadComum,
+              ...(txAfet.id === txSelecionada.id && escopoAlteracao === 'este'
+                ? { date: editData }
+                : {}),
+              card_id: cartaoDestinoObj.id,
+              invoice_id: fatDestino.id,
+            })
+            .eq('id', txAfet.id)
+        })
+      )
+
+      const primeiroErro = resultados.find((r) => r.error)?.error
+      if (primeiroErro) {
+        setErroGeral('Erro ao mover movimentações para o novo cartão: ' + primeiroErro.message)
+        setSalvando(false)
+        return
+      }
+    } else if (escopoAlteracao === 'proximos' && txSelecionada.recurring_rule_id) {
       const { error } = await supabase
         .from('transactions')
         .update(payloadComum)
@@ -700,11 +826,6 @@ export default function MovimentacoesPage() {
         return
       }
     } else if (escopoAlteracao === 'proximos' && txSelecionada.installment_group_id) {
-      afetadas = transacoes.filter(
-        (t) =>
-          t.installment_group_id === txSelecionada.installment_group_id &&
-          t.date >= txSelecionada.date
-      )
       const { error } = await supabase
         .from('transactions')
         .update(payloadComum)
@@ -733,9 +854,9 @@ export default function MovimentacoesPage() {
     }
 
     // Sincroniza transações vinculadas de reembolso de terceiro e cobertura de fatura
-    // (remove somente pendências não efetivadas e recria com os novos valores/nomes)
-    if (ehCreditoCompra && txSelecionada.card_id) {
-      const cardObj = cartoes.find((c) => c.id === txSelecionada.card_id)
+    // (remove somente pendências não efetivadas e recria com os novos valores/cartão/fatura)
+    if (ehCreditoCompra && (cartaoDestinoObj || txSelecionada.card_id)) {
+      const cardObj = cartaoDestinoObj ?? cartoes.find((c) => c.id === txSelecionada.card_id)
       const idsAfetados = afetadas.map((t) => t.id)
       const statusPendentes: TransactionStatus[] = ['pendente', 'a_vencer', 'a_receber', 'atrasado']
 
@@ -795,12 +916,15 @@ export default function MovimentacoesPage() {
 
           const novasVinculadas: Record<string, unknown>[] = []
           afetadas.forEach((txAfet) => {
-            const inv = txAfet.invoice_id ? faturaMap[txAfet.invoice_id] : null
+            const novaFatInfo = mapaNovaFaturaPorTxId[txAfet.id]
+            const inv = !novaFatInfo && txAfet.invoice_id ? faturaMap[txAfet.invoice_id] : null
             const dataRef = txAfet.id === txSelecionada.id ? editData : txAfet.date
             const per = inv
               ? { year: inv.reference_year, month: inv.reference_month }
               : calcularPeriodoFatura(dataRef, cardObj.closing_day)
+            const invoiceIdEfetivo = novaFatInfo?.invoiceId ?? txAfet.invoice_id
             const vencIso =
+              novaFatInfo?.vencIso ||
               inv?.due_date ||
               getDatasFatura(per.year, per.month, cardObj.closing_day, cardObj.due_day)
                 .vencimentoIso
@@ -825,7 +949,7 @@ export default function MovimentacoesPage() {
                 payment_method: 'pix',
                 account_id: cardObj.linked_account_id,
                 card_id: cardObj.id,
-                invoice_id: txAfet.invoice_id,
+                invoice_id: invoiceIdEfetivo,
                 recurring_rule_id: txAfet.recurring_rule_id,
                 third_party_name: terceiroNomeFinal || 'Terceiro',
                 related_transaction_id: txAfet.id,
@@ -852,7 +976,7 @@ export default function MovimentacoesPage() {
                   account_id: cardObj.linked_account_id,
                   reserve_id: reservaProvObj.id,
                   card_id: cardObj.id,
-                  invoice_id: txAfet.invoice_id,
+                  invoice_id: invoiceIdEfetivo,
                   recurring_rule_id: txAfet.recurring_rule_id,
                   related_transaction_id: txAfet.id,
                   show_in_planning: true,
@@ -875,7 +999,7 @@ export default function MovimentacoesPage() {
                   account_id: contaProvObj.id,
                   destination_account_id: cardObj.linked_account_id,
                   card_id: cardObj.id,
-                  invoice_id: txAfet.invoice_id,
+                  invoice_id: invoiceIdEfetivo,
                   recurring_rule_id: txAfet.recurring_rule_id,
                   related_transaction_id: txAfet.id,
                   show_in_planning: true,
@@ -894,11 +1018,19 @@ export default function MovimentacoesPage() {
 
     setSalvando(false)
     setTxSelecionada(null)
-    mostrarFeedback(
-      escopoAlteracao === 'proximos'
-        ? 'Movimentação atualizada para este e os próximos meses!'
-        : 'Movimentação atualizada com sucesso!'
-    )
+    if (trocandoCartao && cartaoDestinoObj) {
+      mostrarFeedback(
+        escopoAlteracao === 'proximos'
+          ? `Lançamentos movidos para o cartão ${cartaoDestinoObj.name} (${afetadas.length} meses) e atualizados!`
+          : `Movimentação movida para o cartão ${cartaoDestinoObj.name} com sucesso!`
+      )
+    } else {
+      mostrarFeedback(
+        escopoAlteracao === 'proximos'
+          ? 'Movimentação atualizada para este e os próximos meses!'
+          : 'Movimentação atualizada com sucesso!'
+      )
+    }
     await carregarDados()
   }
 
@@ -1996,9 +2128,20 @@ export default function MovimentacoesPage() {
                   </div>
                 )}
 
-              {/* Compra de terceiro + Provisão / Cobertura em compras no cartão já lançadas */}
+              {/* Trocar cartão + Compra de terceiro + Provisão / Cobertura em compras no cartão já lançadas */}
               {txSelecionada.payment_method === 'credito' && txSelecionada.kind === 'despesa' && (() => {
-                const cardObj = cartoes.find((c) => c.id === txSelecionada.card_id)
+                const cartoesAtivos = cartoes.filter((c) => !c.is_archived)
+                const cardOriginal = cartoes.find((c) => c.id === txSelecionada.card_id) ?? null
+                const cardObj =
+                  editTrocarCartao && editCardId
+                    ? cartoes.find((c) => c.id === editCardId) ?? cardOriginal
+                    : cardOriginal
+                const mudandoDeCartao =
+                  editTrocarCartao && Boolean(cardObj) && cardObj?.id !== txSelecionada.card_id
+                const periodoNovoPreview =
+                  mudandoDeCartao && cardObj && editData
+                    ? calcularPeriodoFatura(editData, cardObj.closing_day)
+                    : null
                 const mesmaContaCartao =
                   editProvisaoTipo === 'conta' &&
                   Boolean(cardObj) &&
@@ -2024,6 +2167,88 @@ export default function MovimentacoesPage() {
                 )
                 return (
                   <div className="space-y-3">
+                    {/* Bloco 0: Trocar cartão da fatura (com alerta de confirmação) */}
+                    {cartoesAtivos.length > 1 && (
+                      <div
+                        className={`border p-3 rounded-xl space-y-2.5 text-xs transition-colors ${
+                          mudandoDeCartao
+                            ? 'bg-amber-500/10 border-amber-500/40'
+                            : 'bg-[#1f2937]/40 border-gray-700/60'
+                        }`}
+                      >
+                        <label className="flex items-center gap-2 text-gray-200 cursor-pointer font-medium">
+                          <input
+                            type="checkbox"
+                            checked={editTrocarCartao}
+                            onChange={(e) => {
+                              const c = e.target.checked
+                              setEditTrocarCartao(c)
+                              if (c) {
+                                const outro = cartoesAtivos.find(
+                                  (card) => card.id !== txSelecionada.card_id
+                                )
+                                setEditCardId(outro?.id || txSelecionada.card_id || '')
+                              } else {
+                                setEditCardId(txSelecionada.card_id || '')
+                              }
+                            }}
+                            className="rounded bg-gray-800 border-gray-600 text-amber-500 cursor-pointer"
+                          />
+                          <CreditCard className="w-3.5 h-3.5 text-amber-400" />
+                          <span>
+                            Trocar cartão da fatura{' '}
+                            <span className="text-gray-400 font-normal">
+                              (atual: {cardOriginal?.name || 'Cartão'})
+                            </span>
+                          </span>
+                        </label>
+
+                        {editTrocarCartao && (
+                          <div className="pl-5 space-y-2">
+                            <div>
+                              <label className="block text-[10px] text-gray-400 mb-1">
+                                Novo cartão de crédito
+                              </label>
+                              <select
+                                value={editCardId}
+                                onChange={(e) => setEditCardId(e.target.value)}
+                                className="w-full bg-[#111827] border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
+                              >
+                                {cartoesAtivos.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name} (fecha dia {String(c.closing_day).padStart(2, '0')} • vence dia{' '}
+                                    {String(c.due_day).padStart(2, '0')})
+                                    {c.id === txSelecionada.card_id ? ' — atual' : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {mudandoDeCartao && cardObj && (
+                              <div className="bg-amber-500/15 border border-amber-500/35 rounded-lg p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                                <p className="leading-snug">
+                                  <strong>Atenção:</strong> você vai mover{' '}
+                                  {escopoAlteracao === 'proximos' &&
+                                  (txSelecionada.recurring_rule_id ||
+                                    txSelecionada.installment_group_id)
+                                    ? 'este e os próximos meses'
+                                    : 'este lançamento'}{' '}
+                                  de <strong>{cardOriginal?.name || 'Cartão atual'}</strong> para{' '}
+                                  <strong>{cardObj.name}</strong>
+                                  {periodoNovoPreview
+                                    ? ` (este mês entra na fatura ${MESES_PT[periodoNovoPreview.month - 1]}/${periodoNovoPreview.year})`
+                                    : ''}
+                                  . As faturas e limites dos dois cartões serão recalculados
+                                  automaticamente.
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Bloco 1: Compra de terceiro / dividir valor */}
                     <div className="bg-[#1f2937]/40 border border-gray-700/60 p-3 rounded-xl space-y-2.5 text-xs">
                       <label className="flex items-center gap-2 text-gray-200 cursor-pointer font-medium">
